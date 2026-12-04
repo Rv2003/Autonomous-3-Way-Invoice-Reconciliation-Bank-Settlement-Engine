@@ -52,13 +52,14 @@ export async function fetchDocuments() {
       if (Array.isArray(data)) {
         emailDocs = data.map((item) => ({
           id: `email-${item.id}`,
-          original_name: item.original_filename || `Email_Document_${item.id}.pdf`,
+          original_name: item.original_filename || `Email_Document_${item.id}.txt`,
           size_bytes: item.size_bytes || 0,
           status: item.status?.toLowerCase() === 'received' ? 'uploaded' : (item.status?.toLowerCase() || 'uploaded'),
           uploaded_at: item.received_at,
           source: 'Gmail',
           sender: item.sender,
           sha256: item.sha256,
+          mime_type: item.mime_type || '',
         }));
       }
     } catch {

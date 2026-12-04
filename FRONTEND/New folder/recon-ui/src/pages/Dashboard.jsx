@@ -189,7 +189,7 @@ export default function Dashboard() {
       id: document.id,
       name: cleanName,
       source: sourceLabel,
-      type: 'PDF document',
+      type: document.mime_type?.startsWith('text/') ? 'Email message' : 'PDF document',
       company: companyLabel,
       status: displayDocumentStatus(document.status),
     };
@@ -303,7 +303,7 @@ export default function Dashboard() {
             color="#e53935"
             bg="#ffebee"
             title="Gmail Extraction"
-            sub="Attachments from the inbox"
+            sub="Emails & attachments from the inbox"
             tag={<Chip size="small" label="● Live" sx={{ bgcolor: '#ffebee', color: '#e53935', fontWeight: 600 }} />}
           />
           <Box sx={{ bgcolor: '#f5f7fa', borderRadius: 2, p: 1.5, mb: 1 }}>

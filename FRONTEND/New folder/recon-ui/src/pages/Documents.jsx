@@ -95,7 +95,7 @@ export default function Documents() {
       id: document.id,
       name: document.original_name ? document.original_name.replace(/^\[telegram\]\s*/i, '') : '',
       source: (document.source === 'Documents via Telegram' || document.source === 'telegram' || document.source === 'Telegram' || document.original_name?.toLowerCase().includes('telegram')) ? 'Documents via Telegram' : (document.source || 'Manual upload'),
-      type: 'PDF document',
+      type: document.mime_type?.startsWith('text/') ? 'Email message' : 'PDF document',
       company: document.sender || '—',
       received: formatReceived(document.uploaded_at),
       size: formatFileSize(document.size_bytes),

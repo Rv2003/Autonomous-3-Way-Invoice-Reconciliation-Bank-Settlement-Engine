@@ -6,11 +6,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/gmail"
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/inbound"
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/pdf"
 	"github.com/jackc/pgx/v5/pgtype"
+	gmailapi "google.golang.org/api/gmail/v1"
 )
 
 type Processor struct {
@@ -94,180 +96,17 @@ func (p *Processor) Process(
 
 	// 5. Process every new Gmail message.
 	for _, messageID := range history.MessageIDs {
-		// Skip if already processed or deleted
-		if existing, err := p.inboundService.GetDocumentByExternalID(ctx, "email", messageID); err == nil && existing.ID != 0 {
-			continue
-		}
-
-		// 5a. Retrieve the complete Gmail message.
-		message, err := p.gmailClient.GetMessage(
-			ctx,
-			messageID,
-		)
-		if err != nil {
+		if _, err := p.processMessage(ctx, messageID); err != nil {
 			_, _ = p.service.MarkIngestionEventFailed(
 				ctx,
 				eventID,
 				err.Error(),
 			)
-
-			return fmt.Errorf(
-				"get Gmail message %q: %w",
-				messageID,
-				err,
-			)
-		}
-
-		// 5b. Extract the sender.
-		sender, err := gmail.ExtractSender(message)
-		if err != nil {
-			_, _ = p.service.MarkIngestionEventFailed(
-				ctx,
-				eventID,
-				err.Error(),
-			)
-
-			return fmt.Errorf(
-				"extract Gmail sender %q: %w",
-				messageID,
-				err,
-			)
-		}
-
-		// 5c. Extract the plain-text email body.
-		body, err := gmail.ExtractBody(message)
-		if err != nil {
-			_, _ = p.service.MarkIngestionEventFailed(
-				ctx,
-				eventID,
-				err.Error(),
-			)
-
-			return fmt.Errorf(
-				"extract Gmail message body %q: %w",
-				messageID,
-				err,
-			)
-		}
-
-		// 5d. Find attachments in the Gmail message.
-		attachments, err := gmail.ListAttachments(message)
-		if err != nil {
-			_, _ = p.service.MarkIngestionEventFailed(
-				ctx,
-				eventID,
-				err.Error(),
-			)
-
-			return fmt.Errorf(
-				"list Gmail attachments %q: %w",
-				messageID,
-				err,
-			)
-		}
-
-		// The email body is currently extracted successfully.
-		// It will be used later when email metadata/content
-		// is persisted into the reconciliation workflow.
-		_ = body
-
-		// 5e. Process PDF attachments.
-		for _, attachment := range attachments {
-			if !isPDFAttachment(
-				attachment.Filename,
-				attachment.MimeType,
-			) {
-				continue
-			}
-
-			// Download the actual attachment bytes from Gmail.
-			data, err := p.gmailClient.DownloadAttachment(
-				ctx,
-				message.Id,
-				attachment.AttachmentID,
-			)
-			if err != nil {
-				_, _ = p.service.MarkIngestionEventFailed(
-					ctx,
-					eventID,
-					err.Error(),
-				)
-
-				return fmt.Errorf(
-					"download PDF attachment %q from Gmail message %q: %w",
-					attachment.Filename,
-					messageID,
-					err,
-				)
-			}
-
-			if len(data) == 0 {
-				err := fmt.Errorf(
-					"PDF attachment %q is empty",
-					attachment.Filename,
-				)
-
-				_, _ = p.service.MarkIngestionEventFailed(
-					ctx,
-					eventID,
-					err.Error(),
-				)
-
-				return err
-			}
-
-			// Store generic inbound-document metadata and file.
-			_, err = p.inboundService.CreateDocument(
-				ctx,
-				inbound.CreateInboundDocumentPayload{
-					Source:            "email",
-					ExternalMessageID: message.Id,
-					Sender:            sender,
-					MediaID:           attachment.AttachmentID,
-					MimeType:          attachment.MimeType,
-					OriginalFilename:  attachment.Filename,
-					Status:            "RECEIVED",
-				},
-				data,
-			)
-			if err != nil {
-				_, _ = p.service.MarkIngestionEventFailed(
-					ctx,
-					eventID,
-					err.Error(),
-				)
-
-				return fmt.Errorf(
-					"store inbound document %q: %w",
-					attachment.Filename,
-					err,
-				)
-			}
-
-			// Preserve the existing PDF storage path.
-			_, err = p.pdfService.CreatePdfFromBytes(
-				ctx,
-				attachment.Filename,
-				data,
-			)
-			if err != nil {
-				_, _ = p.service.MarkIngestionEventFailed(
-					ctx,
-					eventID,
-					err.Error(),
-				)
-
-				return fmt.Errorf(
-					"store PDF attachment %q: %w",
-					attachment.Filename,
-					err,
-				)
-			}
+			return err
 		}
 	}
 
-	// 6. All discovered messages and PDF attachments
-	//    were processed successfully.
+	// 6. All discovered messages were processed successfully.
 	_, err = p.service.MarkIngestionEventProcessed(
 		ctx,
 		eventID,
@@ -282,6 +121,7 @@ func (p *Processor) Process(
 	return nil
 }
 
+// SyncRecent scans recent INBOX messages and stores any unseen emails (with or without PDF attachments).
 func (p *Processor) SyncRecent(
 	ctx context.Context,
 	maxMessages int,
@@ -292,6 +132,7 @@ func (p *Processor) SyncRecent(
 
 	messages, err := p.gmailClient.Service().Users.Messages.
 		List("me").
+		LabelIds("INBOX").
 		MaxResults(int64(maxMessages)).
 		Do()
 	if err != nil {
@@ -300,65 +141,211 @@ func (p *Processor) SyncRecent(
 
 	count := 0
 	for _, msgRef := range messages.Messages {
-		// Check if this message was already ingested or deleted
-		if existing, err := p.inboundService.GetDocumentByExternalID(ctx, "email", msgRef.Id); err == nil && existing.ID != 0 {
-			continue
-		}
-
-		message, err := p.gmailClient.GetMessage(ctx, msgRef.Id)
+		saved, err := p.processMessage(ctx, msgRef.Id)
 		if err != nil {
 			continue
 		}
-
-		sender, _ := gmail.ExtractSender(message)
-		attachments, err := gmail.ListAttachments(message)
-		if err != nil {
-			continue
-		}
-
-		for _, attachment := range attachments {
-			if !isPDFAttachment(attachment.Filename, attachment.MimeType) {
-				continue
-			}
-
-			data, err := p.gmailClient.DownloadAttachment(
-				ctx,
-				message.Id,
-				attachment.AttachmentID,
-			)
-			if err != nil || len(data) == 0 {
-				continue
-			}
-
-			_, err = p.inboundService.CreateDocument(
-				ctx,
-				inbound.CreateInboundDocumentPayload{
-					Source:            "email",
-					ExternalMessageID: message.Id,
-					Sender:            sender,
-					MediaID:           attachment.AttachmentID,
-					MimeType:          attachment.MimeType,
-					OriginalFilename:  attachment.Filename,
-					Status:            "RECEIVED",
-				},
-				data,
-			)
-			if err != nil {
-				// Duplicate or error, continue
-				continue
-			}
-
-			_, _ = p.pdfService.CreatePdfFromBytes(
-				ctx,
-				attachment.Filename,
-				data,
-			)
-
+		if saved {
 			count++
 		}
 	}
 
 	return count, nil
+}
+
+// processMessage retrieves one Gmail message and stores either its PDF attachments
+// or, when no PDF attachment is present, its formatted text body in inbound_documents.
+func (p *Processor) processMessage(ctx context.Context, messageID string) (bool, error) {
+	// Skip if already ingested or marked DELETED.
+	if existing, err := p.inboundService.GetDocumentByExternalID(ctx, "email", messageID); err == nil && existing.ID != 0 {
+		return false, nil
+	}
+
+	message, err := p.gmailClient.GetMessage(ctx, messageID)
+	if err != nil {
+		return false, fmt.Errorf("get Gmail message %q: %w", messageID, err)
+	}
+
+	if isIgnoredGmailMessage(message) {
+		return false, nil
+	}
+
+	sender, err := gmail.ExtractSender(message)
+	if err != nil {
+		sender = "Unknown Sender"
+	}
+
+	subject := gmail.ExtractSubject(message)
+
+	body, err := gmail.ExtractBody(message)
+	if err != nil {
+		return false, fmt.Errorf("extract Gmail message body %q: %w", messageID, err)
+	}
+
+	attachments, err := gmail.ListAttachments(message)
+	if err != nil {
+		return false, fmt.Errorf("list Gmail attachments %q: %w", messageID, err)
+	}
+
+	var pdfAttachments []gmail.AttachmentInfo
+	for _, attachment := range attachments {
+		if isPDFAttachment(attachment.Filename, attachment.MimeType) {
+			pdfAttachments = append(pdfAttachments, attachment)
+		}
+	}
+
+	if len(pdfAttachments) > 0 {
+		return p.storePDFAttachments(ctx, message.Id, sender, pdfAttachments)
+	}
+
+	return p.storeEmailBodyDocument(ctx, message.Id, sender, subject, body)
+}
+
+func (p *Processor) storePDFAttachments(
+	ctx context.Context,
+	messageID string,
+	sender string,
+	attachments []gmail.AttachmentInfo,
+) (bool, error) {
+	saved := false
+	for _, attachment := range attachments {
+		data, err := p.gmailClient.DownloadAttachment(
+			ctx,
+			messageID,
+			attachment.AttachmentID,
+		)
+		if err != nil {
+			return saved, fmt.Errorf(
+				"download PDF attachment %q from Gmail message %q: %w",
+				attachment.Filename,
+				messageID,
+				err,
+			)
+		}
+
+		if len(data) == 0 {
+			return saved, fmt.Errorf("PDF attachment %q is empty", attachment.Filename)
+		}
+
+		_, err = p.inboundService.CreateDocument(
+			ctx,
+			inbound.CreateInboundDocumentPayload{
+				Source:            "email",
+				ExternalMessageID: messageID,
+				Sender:            sender,
+				MediaID:           attachment.AttachmentID,
+				MimeType:          attachment.MimeType,
+				OriginalFilename:  attachment.Filename,
+				Status:            "RECEIVED",
+			},
+			data,
+		)
+		if err != nil {
+			return saved, fmt.Errorf("store inbound document %q: %w", attachment.Filename, err)
+		}
+
+		if _, err := p.pdfService.CreatePdfFromBytes(ctx, attachment.Filename, data); err != nil {
+			return saved, fmt.Errorf("store PDF attachment %q: %w", attachment.Filename, err)
+		}
+
+		saved = true
+	}
+
+	return saved, nil
+}
+
+func (p *Processor) storeEmailBodyDocument(
+	ctx context.Context,
+	messageID string,
+	sender string,
+	subject string,
+	body string,
+) (bool, error) {
+	content := formatEmailBodyContent(sender, subject, body)
+	filename := formatEmailTextFilename(subject, messageID)
+
+	_, err := p.inboundService.CreateDocument(
+		ctx,
+		inbound.CreateInboundDocumentPayload{
+			Source:            "email",
+			ExternalMessageID: messageID,
+			Sender:            sender,
+			MediaID:           "email-body",
+			MimeType:          "text/plain; charset=utf-8",
+			OriginalFilename:  filename,
+			Status:            "RECEIVED",
+		},
+		[]byte(content),
+	)
+	if err != nil {
+		return false, fmt.Errorf("store inbound email body %q: %w", filename, err)
+	}
+
+	return true, nil
+}
+
+func formatEmailBodyContent(sender, subject, body string) string {
+	displaySubject := strings.TrimSpace(subject)
+	if displaySubject == "" {
+		displaySubject = "(No Subject)"
+	}
+
+	displayBody := strings.TrimSpace(body)
+	if displayBody == "" {
+		displayBody = "(No message body)"
+	}
+
+	return fmt.Sprintf("From: %s\nSubject: %s\n\n%s\n", sender, displaySubject, displayBody)
+}
+
+func formatEmailTextFilename(subject, messageID string) string {
+	trimmed := strings.TrimSpace(subject)
+	var b strings.Builder
+	lastUnderscore := false
+
+	for _, r := range trimmed {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '.' {
+			b.WriteRune(r)
+			lastUnderscore = false
+			continue
+		}
+		if !lastUnderscore && b.Len() > 0 {
+			b.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+
+	slug := strings.Trim(b.String(), "_.")
+	if runes := []rune(slug); len(runes) > 60 {
+		slug = strings.Trim(string(runes[:60]), "_.")
+	}
+	if slug == "" {
+		shortID := messageID
+		if len(shortID) > 8 {
+			shortID = shortID[:8]
+		}
+		if shortID == "" {
+			shortID = "message"
+		}
+		slug = "Email_" + shortID
+	}
+
+	return slug + ".txt"
+}
+
+func isIgnoredGmailMessage(message *gmailapi.Message) bool {
+	if gmail.HasLabel(message, "DRAFT") ||
+		gmail.HasLabel(message, "TRASH") ||
+		gmail.HasLabel(message, "SPAM") {
+		return true
+	}
+
+	// Ignore outbound-only sent emails while allowing self-sent tests that are also in INBOX.
+	if gmail.HasLabel(message, "SENT") && !gmail.HasLabel(message, "INBOX") {
+		return true
+	}
+
+	return false
 }
 
 func isPDFAttachment(
