@@ -2,6 +2,14 @@
 
 This repository contains a Go API, PostgreSQL database, and React/Vite frontend for invoice reconciliation.
 
+## Features
+
+- Sign-in with HttpOnly cookie authentication, role-protected administrator tools, and profile/password management.
+- Invoice document intake by manual PDF upload and Telegram bot; incoming Telegram files are stored and listed with document records.
+- Shared Gmail inbox connection through Google OAuth, with recent inbox message previews for administrators.
+- Authenticated reconciliation workspace with dashboard, document search and filters, review queue, match detail, ledger, user management, and profile pages.
+- Configurable credentialed CORS for local development and explicitly allowlisted hosted frontend origins.
+
 ## Prerequisites
 
 - Docker with Docker Compose
@@ -44,9 +52,65 @@ Paste one value into `JWT_SECRET` and the other into `POSTGRES_PASSWORD` in `BAC
 | `JWT_SECRET` | Yes | Signs API login tokens; use a random value at least 32 characters long. |
 | `POSTGRES_PASSWORD` | Recommended | Sets the local database password used by PostgreSQL and the API connection. |
 | `COOKIE_SECURE` | Production | Set to `true` when the API is served over HTTPS; leave `false` for local HTTP development. |
-| `GOOSE_DBSTRING` | For local Go runs/tools | Database connection string; Docker Compose supplies the API's value automatically. |
+| `CORS_ALLOWED_ORIGINS` | For hosted frontends | Comma-separated exact frontend origins (scheme and host, with optional port; no path). Localhost origins are allowed by default. |
+| `GOOSE_DBSTRING` | For local Go runs/tools | Local PostgreSQL connection string; set it in `BACKEND/.env` using the same password as `POSTGRES_PASSWORD`. Docker Compose supplies the API's value automatically. |
 | `SEED_USER_PASSWORD` | Only when creating a test user | Password input consumed by the one-off user-creation command. |
-| `VITE_API_BASE_URL` | Optional | Frontend API base URL; defaults to `http://localhost:8080`. |
+| `TELEGRAM_BOT_TOKEN` | Optional | Telegram Bot API token for incoming invoice intake webhook. |
+| `GMAIL_CLIENT_ID` | For Gmail authorization/testing | OAuth client ID from your Google Cloud Web application credentials. |
+| `GMAIL_CLIENT_SECRET` | For Gmail authorization/testing | OAuth client secret from your Google Cloud **Web application** credentials. Keep this value private. |
+| `GMAIL_TOKEN_FILE` | Optional | Path to the OAuth token JSON file; defaults to `tokens/gmail-token.json` when run from `BACKEND`. Docker Compose mounts this folder for the API. |
+| `GMAIL_REDIRECT_URL` | Optional | OAuth callback URL; use `http://localhost:8081/email/gmail/callback` with Docker Compose or `http://localhost:8080/email/gmail/callback` for a locally run API. Register the exact URL used by the API in Google Cloud. |
+| `GMAIL_FRONTEND_URL` | Optional | Where to return after Gmail authorization; defaults to `http://localhost:5173/`. |
+| `VITE_API_BASE_URL` | Optional | Frontend API base URL; defaults to `http://localhost:8081` for Docker Compose. Use `http://localhost:8080` for a locally run API. |
+
+### Configure Gmail OAuth
+
+In Google Cloud, enable the Gmail API, configure the OAuth consent screen, and create an OAuth client with the **Web application** type. Add the exact callback URI `http://localhost:8081/email/gmail/callback` for Docker Compose or `http://localhost:8080/email/gmail/callback` for a locally run API to its authorized redirect URIs. Add the client ID and secret to `BACKEND/.env` as `GMAIL_CLIENT_ID` and `GMAIL_CLIENT_SECRET`. If the consent screen is in testing mode, add the Gmail account as a test user. Keep `.env` private.
+
+Set `GOOSE_DBSTRING` in `BACKEND/.env` to connect local Go tools to PostgreSQL. Use the same password as `POSTGRES_PASSWORD` and `host=localhost` when the database runs in Docker.
+
+Admins connect the shared inbox from the dashboard using **Connect Gmail**. Google prompts for read-only access once; on callback, the app verifies the Gmail address, registers it as an active mailbox, saves the token, and returns to the dashboard. For Docker Compose use `http://localhost:8081/email/gmail/callback`; for `go run ./cmd` use `http://localhost:8080/email/gmail/callback`. Register the exact URI for the mode you use in Google Cloud. The Gmail account must be an approved test user if the consent screen is in testing mode.
+
+To check an already connected mailbox, run this from the `BACKEND` directory:
+
+```powershell
+go run ./cmd/gmail-test
+```
+
+The dashboard fetches the latest 10 inbox messages for administrator accounts; use **Fetch latest emails** to refresh. The messages endpoint returns sender, subject, snippet, received date, and whether attachments exist; it does not download message bodies or attachments. Docker Compose passes OAuth settings from `BACKEND/.env` to the API and mounts the token directory so the callback can save the token. The token directory is ignored by Git.
+
+### Configure Telegram document intake
+
+Telegram intake receives invoice documents and photos sent to a bot, stores them under `uploads/telegram`, and records them in PostgreSQL. PDF files are also added to the PDF document list. Intake does not itself run OCR or reconciliation.
+
+1. Create a bot with Telegram's **@BotFather** and copy its token. If a token has been exposed, revoke it with BotFather and create a replacement.
+2. Set `TELEGRAM_BOT_TOKEN` in `BACKEND/.env`. Keep this file private. Restart the API whenever you change the token; the running process does not reload `.env`.
+3. Start the API. From `BACKEND`, use `docker compose up -d --build` for Docker Compose (host port `8081`), or `go run ./cmd` for a local Go run (host port `8080`).
+4. Give Telegram a public HTTPS URL for the local API. For local testing, run ngrok in the same operating system/network context as the API:
+
+   ```powershell
+   ngrok http 8081
+   ```
+
+   Use port `8081` with Docker Compose; use `ngrok http 8080` with a locally run Go API. Keep ngrok running. Copy its HTTPS forwarding address, then verify `https://<ngrok-host>/health` returns `hi`. If ngrok runs inside WSL while the API runs on Windows, `localhost` may refer to a different service; run ngrok on Windows or target the Windows host address and verify the health response before continuing.
+5. Register the webhook from PowerShell. Replace the placeholder with the HTTPS address ngrok displayed:
+
+   ```powershell
+   $credential = Get-Credential -UserName "telegram" -Message "Enter the bot token as the password"
+   $token = $credential.GetNetworkCredential().Password
+   $webhookUrl = "https://<ngrok-host>/webhooks/telegram"
+   Invoke-RestMethod -Method Post `
+     -Uri ("https://api.telegram.org/bot{0}/setWebhook" -f $token) `
+     -Body @{ url = $webhookUrl }
+   Invoke-RestMethod `
+     -Uri ("https://api.telegram.org/bot{0}/getWebhookInfo" -f $token)
+   Remove-Variable token,credential
+   ```
+
+   Confirm the webhook info contains the URL you registered and no `last_error_message`. If the ngrok URL changes, register the new URL again. For production, use a stable public HTTPS domain instead of a temporary ngrok URL.
+6. Open the bot in Telegram, send `/start`, then send an invoice PDF as a document or send a photo. Check the Documents page or `GET /telegram/feed`. Duplicate Telegram message deliveries are ignored.
+
+The webhook returns an HTTP response before file processing finishes, so an HTTP `200` in ngrok does not guarantee that the document was stored. If a document is missing, check the API terminal for `failed to process telegram message` and confirm the API is running with the current bot token.
 
 ## Start the application with Docker
 
@@ -59,9 +123,9 @@ docker compose ps
 docker compose logs -f api
 ```
 
-The Compose stack starts the API and PostgreSQL. The API listens on port `8080`; PostgreSQL is available on port `5432`. Database migrations are embedded in the API and run automatically before it begins serving requests. The current migrations create the `pdfs` and `users` tables.
+The Compose stack starts the API and PostgreSQL. The API listens on container port `8080` and is exposed on host port `8081`; PostgreSQL is available on port `5432`. Database migrations are embedded in the API and run automatically before it begins serving requests.
 
-Check the API health endpoint at <http://localhost:8080/health>. Stop the services without deleting database data with:
+Check the API health endpoint at <http://localhost:8081/health>. Stop the services without deleting database data with:
 
 ```bash
 docker compose down
@@ -89,13 +153,13 @@ npm ci
 npm run dev
 ```
 
-Open <http://localhost:5173>. The frontend uses `http://localhost:8080` as its default API URL. To use another API URL, create `FRONTEND/New folder/recon-ui/.env.local` with:
+Open <http://localhost:5173>. The frontend defaults to `http://localhost:8081` for the Docker Compose API. If you run the API directly with `go run ./cmd`, create `FRONTEND/New folder/recon-ui/.env.local` with:
 
 ```env
 VITE_API_BASE_URL=http://localhost:8080
 ```
 
-Restart Vite after changing frontend environment variables. The API allows local loopback origins and credentialed requests. Use `http://localhost:5173` during development. For HTTPS deployments, set `COOKIE_SECURE=true` so the authentication cookie is only sent over HTTPS.
+Restart Vite after changing frontend environment variables. The API allows local loopback origins and credentialed requests. Use `http://localhost:5173` during development. For a hosted frontend, set `CORS_ALLOWED_ORIGINS` in `BACKEND/.env` to its exact origin, such as `https://recon.example.com` (without a trailing slash), then rebuild/restart the API. Separate multiple origins with commas. Do not use `*`; credentialed requests require a specific origin. For HTTPS deployments, set `COOKIE_SECURE=true` so the authentication cookie is only sent over HTTPS.
 
 ## Create a test login
 
@@ -126,9 +190,15 @@ Use the email and password entered above to sign in at <http://localhost:5173/lo
 | `POST` | `/auth/login` | Public | Authenticate with email and password |
 | `GET` | `/auth/me` | HttpOnly auth cookie | Return the authenticated user's profile |
 | `POST` | `/auth/logout` | Public; clears auth cookie | Sign out |
+| `GET` | `/email/gmail/connect` | Administrator | Start shared Gmail OAuth connection |
+| `GET` | `/email/gmail/callback` | Administrator | Complete OAuth, register the mailbox, and save its token |
+| `GET` | `/email/messages` | Administrator | Fetch recent messages from the registered Gmail inbox |
+| `POST` | `/webhooks/gmail` | Public webhook | Receive Gmail Pub/Sub notifications |
 | `GET` | `/pdf` | Public | List PDF records |
 | `GET` | `/pdf/{id}/file` | Public | View an uploaded PDF inline |
 | `POST` | `/pdf/submit` | Public | Upload a PDF |
+| `POST` | `/webhooks/telegram` | Public | Telegram intake webhook for invoice documents |
+| `GET` | `/telegram/feed` | Public | Feed of incoming documents received via Telegram |
 
 Authentication uses an HttpOnly, SameSite=Lax cookie. The login JSON response includes the JWT as `token` alongside the `user` object. JWTs expire after 30 minutes by default or 30 days when “Keep me signed in” is selected. JavaScript cannot read the cookie; browser requests send it with credentials.
 
@@ -149,15 +219,13 @@ go test ./...
 go build ./cmd
 ```
 
-To run the Go API directly instead of the API container, keep PostgreSQL running, load `BACKEND/.env` into the shell, set `GOOSE_DBSTRING` to use `host=localhost` and the same `POSTGRES_PASSWORD`, then run `go run ./cmd`. Do not run both API versions on port `8080` simultaneously.
+To run the Go API directly instead of the API container, keep PostgreSQL running, load `BACKEND/.env` into the shell, set `GOOSE_DBSTRING` to use `host=localhost` and the same `POSTGRES_PASSWORD`, then run `go run ./cmd`. The direct Go API listens on host port `8080`; Docker Compose exposes the API on host port `8081`.
 
 ## Troubleshooting
 
 - **Compose says `JWT_SECRET` is missing:** create `BACKEND/.env` from `BACKEND/.env.example` and set `JWT_SECRET`.
 - **Login returns `401`:** check that the user exists, the email is correct, and the password matches the one used when creating the account.
-- **Login reports a network or CORS error:** verify the API is running on port `8080`, open the frontend at `http://localhost:5173`, and restart/rebuild the API after backend CORS changes.
+- **Login reports a network or CORS error:** verify the API is running on host port `8081` with Docker Compose or `8080` when run directly, confirm the frontend origin is localhost or listed in `CORS_ALLOWED_ORIGINS`, and restart/rebuild the API after changing backend settings.
+- **Telegram messages do not arrive:** confirm the API is running, the HTTPS tunnel targets the correct API port (`8081` for Docker Compose or `8080` for a local Go run), `/health` responds through the public URL, and `getWebhookInfo` shows the current `/webhooks/telegram` URL.
+- **Telegram documents are not saved:** restart the API after changing `TELEGRAM_BOT_TOKEN`, verify the token with BotFather, and check the API terminal for `failed to process telegram message`.
 - **A database table is missing:** check `docker compose logs api` for migration errors. Migrations run at API startup and do not require deleting the database volume.
-
-## Keeping documentation current
-
-When setup commands, environment variables, ports, routes, migrations, or development workflows change, update this README and the relevant component README in the same change. Keep secrets out of documentation; use placeholders and explain how to generate local values.
