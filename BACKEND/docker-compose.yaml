@@ -1,4 +1,18 @@
 services:
+  ocr-service:
+    build:
+      context: ../ai-service
+      dockerfile: Dockerfile
+    profiles:
+      - ocr
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      OCR_DPI: ${OCR_DPI:-200}
+      MIN_TEXT_CHARS: ${MIN_TEXT_CHARS:-40}
+      OCR_DET_LIMIT_SIDE: ${OCR_DET_LIMIT_SIDE:-960}
+      OCR_WORKERS: ${OCR_WORKERS:-1}
+    restart: unless-stopped
   api:
     build:
       context: .

@@ -62,6 +62,10 @@ Paste one value into `JWT_SECRET` and the other into `POSTGRES_PASSWORD` in `BAC
 | `GMAIL_REDIRECT_URL` | Optional | OAuth callback URL; use `http://localhost:8081/email/gmail/callback` with Docker Compose or `http://localhost:8080/email/gmail/callback` for a locally run API. Register the exact URL used by the API in Google Cloud. |
 | `GMAIL_FRONTEND_URL` | Optional | Where to return after Gmail authorization; defaults to `http://localhost:5173/`. |
 | `VITE_API_BASE_URL` | Optional | Frontend API base URL; defaults to `http://localhost:8081` for Docker Compose. Use `http://localhost:8080` for a locally run API. |
+| `OCR_DPI` | Optional | OCR render resolution; defaults to `200`. |
+| `MIN_TEXT_CHARS` | Optional | Minimum extracted PDF text characters before using the embedded text layer; defaults to `40`. |
+| `OCR_DET_LIMIT_SIDE` | Optional | PaddleOCR detection image limit; defaults to `960`. |
+| `OCR_WORKERS` | Optional | Maximum asynchronous OCR jobs processed concurrently; defaults to `1`. |
 
 ### Configure Gmail OAuth
 
@@ -132,6 +136,27 @@ docker compose down
 ```
 
 Avoid `docker compose down -v` unless you intend to delete the database volume.
+
+### Run the optional OCR service
+
+The OCR service is an optional Docker Compose profile so the main API and database do not download OCR models or consume OCR resources unless requested. From `BACKEND`, start it with:
+
+```powershell
+docker compose --profile ocr up -d --build ocr-service
+docker compose logs -f ocr-service
+```
+
+The first startup downloads PaddleOCR models and can take several minutes. The service listens locally at <http://localhost:8000>; check <http://localhost:8000/health> or open <http://localhost:8000/docs> for interactive API documentation. The port is bound to the local machine and is not exposed to the network.
+
+Send a PDF or image from PowerShell with `curl.exe`:
+
+```powershell
+curl.exe -F "file=@C:\path\to\invoice.pdf" http://localhost:8000/ocr
+```
+
+`POST /ocr` waits for the OCR result. Add `-F "force_ocr=true"` to ignore embedded PDF text and run OCR on every page. For an asynchronous job, post to `/jobs` with the same multipart fields, then poll `/jobs/<job_id>` until its status is `done` or `failed`. Job state is held in memory and is lost when the service restarts. The service accepts uploads up to 25 MiB.
+
+This service currently runs independently: PDF uploads and Telegram intake are not automatically submitted to it, and OCR results are not saved to the application database. Stop the optional service with `docker compose --profile ocr stop ocr-service`.
 
 ### Automatic API rebuilds during development
 
@@ -218,6 +243,10 @@ cd BACKEND
 go test ./...
 go build ./cmd
 ```
+
+## GitHub Actions
+
+The `CI` workflow runs on pushes and pull requests. It tests and builds the Go backend, installs frontend dependencies from the lockfile and builds the frontend, checks OCR service Python syntax, and validates the Docker Compose configuration. The `OCR service image` workflow builds the OCR Docker image when OCR service or Compose files change. These workflows do not require repository secrets and do not publish container images.
 
 To run the Go API directly instead of the API container, keep PostgreSQL running, load `BACKEND/.env` into the shell, set `GOOSE_DBSTRING` to use `host=localhost` and the same `POSTGRES_PASSWORD`, then run `go run ./cmd`. The direct Go API listens on host port `8080`; Docker Compose exposes the API on host port `8081`.
 

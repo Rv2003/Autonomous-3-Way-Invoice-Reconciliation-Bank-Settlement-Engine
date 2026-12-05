@@ -1,0 +1,42 @@
+name: OCR service image
+
+on:
+  push:
+    paths:
+      - "ai-service/**"
+      - "BACKEND/docker-compose.yaml"
+      - ".github/workflows/ocr-service.yml"
+  pull_request:
+    paths:
+      - "ai-service/**"
+      - "BACKEND/docker-compose.yaml"
+      - ".github/workflows/ocr-service.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build OCR service container
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build OCR service image
+        uses: docker/build-push-action@v6
+        with:
+          context: ai-service
+          file: ai-service/Dockerfile
+          tags: invoice-ocr-service:ci
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

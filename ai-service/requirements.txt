@@ -1,0 +1,8 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34,<1
+python-multipart>=0.0.20,<1
+numpy>=1.26,<3
+pdfplumber>=0.11.7,<1
+pypdfium2>=4.30,<6
+Pillow>=10,<14
+paddleocr>=3,<4

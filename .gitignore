@@ -9,7 +9,8 @@
 *.out
 
 *.log
-
+gen_docs/
+ocr-eval/
 uploads/
 pdf_uploads/
 
