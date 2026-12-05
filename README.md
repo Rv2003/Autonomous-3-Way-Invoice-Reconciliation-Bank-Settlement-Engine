@@ -241,7 +241,7 @@ Backend:
 ```bash
 cd BACKEND
 go test ./...
-go build ./cmd
+go build -o /tmp/invoice-reconciliation-api ./cmd
 ```
 
 ## GitHub Actions
