@@ -15,8 +15,7 @@ import SourceCell, { TelegramLogo } from '../components/SourceCell';
 import DataTable from '../components/DataTable';
 import PdfUploadQueue from '../components/PdfUploadQueue';
 import usePdfUploadQueue from '../hooks/usePdfUploadQueue';
-import { API_BASE_URL, displayDocumentStatus, fetchDocuments, fetchTelegramFeed } from '../api/documents';
-import { fetchGmailMessages } from '../api/email';
+import { API_BASE_URL, displayDocumentStatus, fetchDocuments, fetchTelegramFeed, fetchEmailFeed, fetchEmailMailbox, syncEmailInbox } from '../api/documents';
 import { useAuth } from '../auth/AuthContext';
 
 const types = ['Auto-detect', 'Supplier invoice', 'Purchase order', 'Bank transfer'];
@@ -57,11 +56,27 @@ export default function Dashboard() {
   const [error, setError] = useState('');
   const [tgFeed, setTgFeed] = useState([]);
   const { user } = useAuth();
-  const [gmailInbox, setGmailInbox] = useState(null);
-  const [loadingGmail, setLoadingGmail] = useState(false);
-  const [gmailError, setGmailError] = useState('');
+  const [emailFeed, setEmailFeed] = useState([]);
+  const [mailbox, setMailbox] = useState({ email_address: '', status: 'not_connected' });
+  const [syncingEmail, setSyncingEmail] = useState(false);
+  const [emailError, setEmailError] = useState('');
   const fileInput = useRef(null);
   const uploadQueue = usePdfUploadQueue();
+
+  const handleSyncEmail = async () => {
+    setSyncingEmail(true);
+    setEmailError('');
+    try {
+      const res = await syncEmailInbox();
+      if (!res) {
+        setEmailError('Could not sync Gmail inbox. Check OAuth connection.');
+      }
+      await loadEmailFeed();
+      await loadDocuments();
+    } finally {
+      setSyncingEmail(false);
+    }
+  };
 
   const loadDocuments = useCallback(async () => {
     setLoadingDocuments(true);
@@ -80,33 +95,29 @@ export default function Dashboard() {
     setTgFeed(data);
   }, []);
 
-  const loadGmailInbox = useCallback(async () => {
-    setLoadingGmail(true);
-    setGmailError('');
-    try {
-      setGmailInbox(await fetchGmailMessages(10));
-    } catch (err) {
-      setGmailError(err.message || 'Could not fetch Gmail messages.');
-    } finally {
-      setLoadingGmail(false);
-    }
+  const loadEmailFeed = useCallback(async () => {
+    const data = await fetchEmailFeed();
+    setEmailFeed(data);
+  }, []);
+
+  const loadMailbox = useCallback(async () => {
+    const data = await fetchEmailMailbox();
+    if (data) setMailbox(data);
   }, []);
 
   useEffect(() => {
     loadDocuments();
     loadTgFeed();
+    loadEmailFeed();
+    loadMailbox();
     const timer = setInterval(() => {
       loadDocuments();
       loadTgFeed();
+      loadEmailFeed();
+      loadMailbox();
     }, 4000);
     return () => clearInterval(timer);
-  }, [loadDocuments, loadTgFeed]);
-
-  useEffect(() => {
-    if (user?.role === 'administrator') {
-      loadGmailInbox();
-    }
-  }, [loadGmailInbox, user?.role]);
+  }, [loadDocuments, loadTgFeed, loadEmailFeed, loadMailbox]);
 
   const handleUploadQueue = async () => {
     await uploadQueue.processQueue();
@@ -135,22 +146,57 @@ export default function Dashboard() {
     return [];
   }, [tgFeed]);
 
+  const displayEmailItems = useMemo(() => {
+    if (emailFeed && emailFeed.length > 0) {
+      return emailFeed.map((item) => {
+        const date = item.received_at ? new Date(item.received_at) : null;
+        const timeStr = date && !isNaN(date.getTime())
+          ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          : 'Just now';
+        return {
+          name: item.original_filename || `Email_Invoice_${item.id}.pdf`,
+          meta: `${item.sender || 'Email Supplier'} · ${timeStr}`,
+          status: displayDocumentStatus(item.status),
+        };
+      });
+    }
+    return [];
+  }, [emailFeed]);
+
   const recentDocuments = documents.map((document) => {
     const isTelegram =
       document.source === 'Telegram' ||
       document.source === 'Documents via Telegram' ||
       document.source === 'telegram' ||
       (document.original_name && document.original_name.toLowerCase().includes('telegram'));
+
+    const isEmail =
+      document.source === 'Gmail' ||
+      document.source === 'email' ||
+      (document.original_name && document.original_name.toLowerCase().includes('email'));
+
     const cleanName = isTelegram
       ? document.original_name.replace(/^\[telegram\]\s*/i, '')
       : document.original_name;
 
+    const sourceLabel = isTelegram
+      ? 'Documents via Telegram'
+      : isEmail
+      ? 'Gmail'
+      : (document.source || 'Manual upload');
+
+    const companyLabel = isTelegram
+      ? (document.sender || 'Telegram User')
+      : isEmail
+      ? (document.sender || 'Email Supplier')
+      : '—';
+
     return {
       id: document.id,
       name: cleanName,
-      source: isTelegram ? 'Documents via Telegram' : (document.source || 'Manual upload'),
-      type: 'PDF document',
-      company: isTelegram ? (document.sender || 'Telegram User') : '—',
+      source: sourceLabel,
+      type: document.mime_type?.startsWith('text/') ? 'Email message' : 'PDF document',
+      company: companyLabel,
       status: displayDocumentStatus(document.status),
     };
   });
@@ -171,7 +217,7 @@ export default function Dashboard() {
       <PageHeader
         title="Document Ingestion"
         subtitle="Upload files manually or let Telegram and Gmail feed documents into the reconciliation pipeline."
-        actions={<Button variant="outlined" onClick={() => { loadDocuments(); loadTgFeed(); }} disabled={loadingDocuments || uploadQueue.processing}>Refresh</Button>}
+        actions={<Button variant="outlined" onClick={() => { loadDocuments(); loadTgFeed(); loadEmailFeed(); }} disabled={loadingDocuments || uploadQueue.processing}>Refresh</Button>}
       />
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: 'repeat(2,1fr)', lg: 'repeat(4,1fr)' }, mb: 3 }}>
@@ -181,7 +227,7 @@ export default function Dashboard() {
         <StatCard label="Failed extraction" value="3" sub="Check source files" color="error.main" />
       </Box>
 
-      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', lg: user?.role === 'administrator' ? 'repeat(3,1fr)' : 'repeat(2,1fr)' }, mb: 3 }}>
+      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', lg: 'repeat(3,1fr)' }, mb: 3 }}>
         <Card><CardContent>
           <PanelHeader icon={<CloudUploadIcon />} color="#2563eb" bg="#eff6ff" title="Manual Upload" sub="Admin upload to the pipeline" />
           <Box
@@ -255,45 +301,67 @@ export default function Dashboard() {
           </Stack>
         </CardContent></Card>
 
-        {user?.role === 'administrator' && <Card><CardContent>
-          <PanelHeader icon={<EmailIcon />} color="#e53935" bg="#ffebee" title="Gmail Inbox" sub="Latest messages from the connected mailbox" tag={<Chip size="small" label={loadingGmail ? 'Fetching' : gmailInbox ? 'Connected' : 'Not connected'} sx={{ bgcolor: gmailInbox ? '#e8f5e9' : '#f5f5f5', color: gmailInbox ? '#2e7d32' : '#666', fontWeight: 500 }} />} />
+        {/* Gmail Extraction Card */}
+        <Card><CardContent>
+          <PanelHeader
+            icon={<EmailIcon />}
+            color="#e53935"
+            bg="#ffebee"
+            title="Gmail Extraction"
+            sub="Emails & attachments from the inbox"
+            tag={
+              <Chip
+                size="small"
+                label={mailbox?.email_address ? '● Live' : 'Not connected'}
+                sx={{
+                  bgcolor: mailbox?.email_address ? '#ffebee' : '#f5f5f5',
+                  color: mailbox?.email_address ? '#e53935' : '#666',
+                  fontWeight: 600,
+                }}
+              />
+            }
+          />
           <Box sx={{ bgcolor: '#f5f7fa', borderRadius: 2, p: 1.5, mb: 1 }}>
-            <Stack direction="row" justifyContent="space-between"><Typography variant="caption" color="text.secondary">Mailbox</Typography><Typography variant="caption" fontWeight={500}>{gmailInbox?.email || '—'}</Typography></Stack>
+            <Stack direction="row" justifyContent="space-between">
+              <Typography variant="caption" color="text.secondary">Mailbox</Typography>
+              <Typography variant="caption" fontWeight={600} color="#e53935">{mailbox?.email_address || 'Not connected'}</Typography>
+            </Stack>
+            <Stack direction="row" justifyContent="space-between">
+              <Typography variant="caption" color="text.secondary">Webhook Status</Typography>
+              <Typography variant="caption" fontWeight={500}>
+                {!mailbox?.email_address
+                  ? 'Waiting for Gmail OAuth'
+                  : emailFeed.length > 0
+                  ? `Active · ${emailFeed.length} received`
+                  : 'Active · Listening'}
+              </Typography>
+            </Stack>
           </Box>
-          {gmailError && <Alert severity="error" sx={{ mb: 1 }}>{gmailError}</Alert>}
-          {loadingGmail && <Typography variant="body2" color="text.secondary">Fetching messages…</Typography>}
-          {!loadingGmail && gmailInbox?.messages?.length > 0 && (
-            <List disablePadding>
-              {gmailInbox.messages.map((message, index) => (
-                <Box key={message.id}>
-                  {index > 0 && <Divider component="li" />}
-                  <ListItem disableGutters alignItems="flex-start">
-                    <ListItemAvatar><Avatar sx={{ bgcolor: '#ffebee', color: '#e53935', width: 36, height: 36 }}><EmailIcon fontSize="small" /></Avatar></ListItemAvatar>
-                    <ListItemText
-                      primary={message.subject || '(No subject)'}
-                      secondary={`${message.from || 'Unknown sender'} · ${new Date(message.received_at).toLocaleString()}${message.has_attachments ? ' · Attachment' : ''}${message.snippet ? `\n${message.snippet}` : ''}`}
-                      primaryTypographyProps={{ fontWeight: 500, fontSize: 14, noWrap: true }}
-                      secondaryTypographyProps={{ fontSize: 12, sx: { whiteSpace: 'pre-line', overflowWrap: 'anywhere' } }}
-                    />
-                  </ListItem>
-                </Box>
-              ))}
-            </List>
-          )}
-          {!loadingGmail && !gmailError && gmailInbox && gmailInbox.messages.length === 0 && (
-            <Typography variant="body2" color="text.secondary" sx={{ py: 2 }}>No messages found in the inbox.</Typography>
+          {emailError && <Alert severity="error" sx={{ mb: 1 }}>{emailError}</Alert>}
+          {displayEmailItems.length > 0 ? (
+            <Feed items={displayEmailItems} color="#e53935" bg="#ffebee" />
+          ) : (
+            <Box sx={{ py: 3, textAlign: 'center' }}>
+              <Typography variant="body2" color="text.secondary">No incoming emails yet</Typography>
+              <Typography variant="caption" color="text.secondary">
+                {mailbox?.email_address
+                  ? `Emails sent to ${mailbox.email_address} will appear here`
+                  : 'Connect Gmail or send an invoice email to see it here'}
+              </Typography>
+            </Box>
           )}
           <Stack direction="row" spacing={1} sx={{ mt: 1.5 }}>
-            {!gmailInbox && (
-              <Button fullWidth variant="contained" onClick={() => window.location.assign(`${API_BASE_URL}/email/gmail/connect`)}>
+            {!mailbox?.email_address && user?.role === 'administrator' && (
+              <Button fullWidth variant="contained" size="small" onClick={() => window.location.assign(`${API_BASE_URL}/email/gmail/connect`)}>
                 Connect Gmail
               </Button>
             )}
-            <Button fullWidth variant="outlined" onClick={gmailInbox ? loadGmailInbox : undefined} disabled={loadingGmail || !gmailInbox}>
-              Fetch latest emails
+            <Button fullWidth variant="contained" size="small" onClick={handleSyncEmail} disabled={syncingEmail}>
+              {syncingEmail ? 'Checking…' : 'Sync Inbox'}
             </Button>
+            <Button variant="outlined" size="small" onClick={loadEmailFeed}>Refresh</Button>
           </Stack>
-        </CardContent></Card>}
+        </CardContent></Card>
       </Box>
 
       <Card>
