@@ -151,6 +151,31 @@ go build ./cmd
 
 To run the Go API directly instead of the API container, keep PostgreSQL running, load `BACKEND/.env` into the shell, set `GOOSE_DBSTRING` to use `host=localhost` and the same `POSTGRES_PASSWORD`, then run `go run ./cmd`. Do not run both API versions on port `8080` simultaneously.
 
+## AI Service
+
+The `ai-service` FastAPI microservice classifies procurement and settlement documents (PO, GRN, Supplier Invoice, Bank Transfer Slip) and extracts structured headers, line items, confidence scores, and bounding-box provenance.
+
+- **Prerequisites:** Python 3.11 or later
+- **Port:** `8001`
+- **Setup & start:**
+
+```bash
+cd ai-service
+python -m venv .venv
+# Activate .venv (source .venv/bin/activate on Bash, or .\.venv\Scripts\Activate.ps1 on PowerShell)
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8001
+```
+
+- **Run tests:**
+
+```bash
+cd ai-service
+pytest
+```
+
+See [ai-service/README.md](ai-service/README.md) for endpoint details, the shared JSON contract (`docs/extract_contract_example.json`), and OCR provider integration instructions.
+
 ## Troubleshooting
 
 - **Compose says `JWT_SECRET` is missing:** create `BACKEND/.env` from `BACKEND/.env.example` and set `JWT_SECRET`.
