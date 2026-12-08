@@ -1,0 +1,7 @@
+fastapi
+uvicorn[standard]
+pydantic>=2.9
+python-multipart
+pymupdf
+pytest
+httpx
