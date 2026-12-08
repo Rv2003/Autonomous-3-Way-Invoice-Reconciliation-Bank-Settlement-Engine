@@ -135,7 +135,7 @@
   },
   "line_items": [
     {
-      "row_index": 0,
+      "row_index": 1,
       "description": {
         "value": "Stainless Steel Valve DN50",
         "raw_text": "Stainless Steel Valve DN50",
@@ -204,7 +204,7 @@
       }
     },
     {
-      "row_index": 1,
+      "row_index": 2,
       "description": {
         "value": "Industrial Pressure Gauge 0-10 Bar",
         "raw_text": "Industrial Pressure Gauge 0-10 Bar",

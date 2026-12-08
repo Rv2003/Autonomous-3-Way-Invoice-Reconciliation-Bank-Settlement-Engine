@@ -117,7 +117,7 @@ class ExtractedField(BaseModel):
 class ExtractedLineItem(BaseModel):
     """Single tabular line item extracted from a PO, GRN, or Supplier Invoice."""
 
-    row_index: int = Field(..., ge=0, description="0-indexed row order in the document table")
+    row_index: int = Field(..., ge=0, description="1-indexed row order in the document table")
     description: Optional[ExtractedField] = None
     product_ref: Optional[ExtractedField] = None
     unit: Optional[ExtractedField] = None
