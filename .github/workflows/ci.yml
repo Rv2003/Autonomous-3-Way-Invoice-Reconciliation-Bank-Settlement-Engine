@@ -29,11 +29,71 @@ jobs:
           go-version-file: BACKEND/go.mod
           cache-dependency-path: BACKEND/go.sum
 
-      - name: Run Go tests
-        run: go test ./...
+      - name: Run Go vet
+        run: go vet ./...
 
-      - name: Build API
-        run: go build -o "$RUNNER_TEMP/invoice-reconciliation-api" ./cmd
+      - name: Run Go tests
+        run: go test -race ./...
+
+      - name: Build API and migrator
+        run: |
+          go build -o "$RUNNER_TEMP/invoice-reconciliation-api" ./cmd
+          go build -o "$RUNNER_TEMP/invoice-reconciliation-migrate" ./cmd/migrate
+
+  backend-migrations:
+    name: Backend database migrations
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: invoice_reconciliation
+          POSTGRES_USER: invoice_app
+          POSTGRES_PASSWORD: password123
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U invoice_app -d invoice_reconciliation"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: BACKEND
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: BACKEND/go.mod
+          cache-dependency-path: BACKEND/go.sum
+
+      - name: Run Goose migrations against Postgres 17
+        env:
+          GOOSE_DBSTRING: host=localhost port=5432 user=invoice_app password=password123 dbname=invoice_reconciliation sslmode=disable
+        run: go run ./cmd/migrate
+
+  backend-docker:
+    name: Backend Docker image build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Backend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: BACKEND
+          file: BACKEND/Dockerfile
+          tags: invoice-recon-api:ci
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
   frontend:
     name: Frontend build

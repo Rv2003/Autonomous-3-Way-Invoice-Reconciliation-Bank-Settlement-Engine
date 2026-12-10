@@ -252,7 +252,7 @@ go build -o /tmp/invoice-reconciliation-api ./cmd
 
 ## GitHub Actions
 
-The `CI` workflow runs on pushes and pull requests. It tests and builds the Go backend, installs frontend dependencies from the lockfile and builds the frontend, checks OCR service Python syntax, and validates the Docker Compose configuration. The `OCR service image` workflow builds the OCR Docker image when OCR service or Compose files change. These workflows do not require repository secrets and do not publish container images.
+The `CI` workflow runs on pushes, pull requests, or manual dispatch. It runs Go vet and race-enabled tests, builds the API and migrator, applies database migrations against PostgreSQL 17, builds the backend Docker image, installs frontend dependencies from the lockfile and builds the frontend, checks OCR service Python syntax, and validates the Docker Compose configuration. The `OCR service image` workflow builds the OCR Docker image when OCR service or Compose files change, or on manual dispatch. These workflows do not require repository secrets and do not publish container images.
 
 To run the Go API directly instead of the API container, keep PostgreSQL running, load `BACKEND/.env` into the shell, set `GOOSE_DBSTRING` to use `host=localhost` and the same `POSTGRES_PASSWORD`, then run `go run ./cmd`. The direct Go API listens on host port `8080`; Docker Compose exposes the API on host port `8081`.
 
