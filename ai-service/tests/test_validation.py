@@ -1,6 +1,6 @@
 """Tests for deterministic rule-based extraction validation."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
 
@@ -10,6 +10,7 @@ from app.validation import (
     ValidationCode,
     ValidationConfig,
     ValidationStatus,
+    apply_validation,
     merge_review_flags,
     validate_extraction,
 )
@@ -286,3 +287,124 @@ def test_merge_review_flags_deduplicates_reasons() -> None:
 def test_negative_tolerance_raises_value_error() -> None:
     with pytest.raises(ValueError):
         validate_extraction(_valid_invoice_payload(), ValidationConfig(tolerance=-0.01))
+
+
+def test_apply_validation_matches_contract_example_shape() -> None:
+    contract_payload = {
+        "document_type": "SUPPLIER_INVOICE",
+        "document_type_confidence": 0.96,
+        "headers": {
+            "supplier_name": _field("Acme Industrial Supplies Co., Ltd."),
+            "document_number": _field("INV-2026-00418"),
+            "po_reference": _field("PO-2026-00109"),
+            "grn_reference": _field("GRN-2026-00215"),
+            "document_date": _field("2026-03-15"),
+            "due_date": _field("2026-04-14"),
+            "delivery_date": None,
+            "transfer_date": None,
+            "currency": _field("THB"),
+            "subtotal": _field(25000.0),
+            "tax_amount": _field(1750.0),
+            "discount_amount": None,
+            "additional_charges": None,
+            "grand_total": _field(26750.0),
+        },
+        "line_items": [
+            {
+                "row_index": 1,
+                "product_ref": _field("SSV-DN50"),
+                "description": _field("Stainless Steel Valve DN50"),
+                "unit": _field("PCS"),
+                "quantity": _field(10.0),
+                "unit_price": _field(1500.0),
+                "line_total": _field(15000.0),
+                "row_confidence": 0.97,
+            },
+            {
+                "row_index": 2,
+                "product_ref": _field("IPG-10B"),
+                "description": _field("Industrial Pressure Gauge 0-10 Bar"),
+                "unit": _field("PCS"),
+                "quantity": _field(20.0),
+                "unit_price": _field(500.0),
+                "line_total": _field(10000.0),
+                "row_confidence": 0.9683,
+            },
+        ],
+        "overall_confidence": 0.965,
+        "needs_review": False,
+        "review_reasons": [],
+        "raw_text": "sample contract invoice",
+    }
+
+    updated, report = apply_validation(contract_payload)
+    assert report.status == ValidationStatus.VALID
+    assert updated["needs_review"] is False
+    assert updated["review_reasons"] == []
+
+
+def test_apply_validation_updates_dict_without_mutating_original() -> None:
+    payload = _valid_invoice_payload()
+    payload["needs_review"] = False
+    payload["review_reasons"] = ["Low confidence on po_reference"]
+    payload["headers"]["grand_total"] = _field(99999.0)
+
+    updated, report = apply_validation(payload)
+    assert report.status == ValidationStatus.INVALID
+    assert payload["needs_review"] is False
+    assert payload["review_reasons"] == ["Low confidence on po_reference"]
+    assert updated["needs_review"] is True
+    assert updated["review_reasons"][0] == "Low confidence on po_reference"
+    assert len(updated["review_reasons"]) == 2
+
+
+def test_apply_validation_supports_model_copy_and_dataclass_objects() -> None:
+    @dataclass
+    class FakePydanticModel:
+        document_type: str
+        headers: dict[str, Any]
+        line_items: list[dict[str, Any]]
+        needs_review: bool = False
+        review_reasons: list[str] = field(default_factory=list)
+
+        def model_copy(self, *, update: dict[str, Any]) -> "FakePydanticModel":
+            return FakePydanticModel(
+                document_type=self.document_type,
+                headers=self.headers,
+                line_items=self.line_items,
+                needs_review=update.get("needs_review", self.needs_review),
+                review_reasons=update.get("review_reasons", self.review_reasons),
+            )
+
+    @dataclass
+    class PlainDataclassModel:
+        document_type: str
+        headers: dict[str, Any]
+        line_items: list[dict[str, Any]]
+        needs_review: bool = False
+        review_reasons: list[str] = field(default_factory=list)
+
+    bad_payload = _valid_invoice_payload()
+    bad_payload["headers"]["currency"] = _field("INVALID")
+
+    pydantic_like = FakePydanticModel(
+        document_type="SUPPLIER_INVOICE",
+        headers=bad_payload["headers"],
+        line_items=bad_payload["line_items"],
+    )
+    updated_pydantic, report_one = apply_validation(pydantic_like)
+    assert report_one.status == ValidationStatus.INVALID
+    assert pydantic_like.needs_review is False
+    assert updated_pydantic.needs_review is True
+    assert len(updated_pydantic.review_reasons) == 1
+
+    dc_model = PlainDataclassModel(
+        document_type="SUPPLIER_INVOICE",
+        headers=bad_payload["headers"],
+        line_items=bad_payload["line_items"],
+    )
+    updated_dc, report_two = apply_validation(dc_model)
+    assert report_two.status == ValidationStatus.INVALID
+    assert dc_model.needs_review is False
+    assert updated_dc.needs_review is True
+    assert len(updated_dc.review_reasons) == 1

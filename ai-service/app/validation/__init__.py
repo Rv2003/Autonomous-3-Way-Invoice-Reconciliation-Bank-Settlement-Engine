@@ -8,6 +8,7 @@ from app.validation.rules import (
     ValidationIssue,
     ValidationReport,
     ValidationStatus,
+    apply_validation,
     merge_review_flags,
     validate_extraction,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "ValidationIssue",
     "ValidationReport",
     "ValidationStatus",
+    "apply_validation",
     "merge_review_flags",
     "validate_extraction",
 ]

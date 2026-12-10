@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass, replace
 from datetime import date, datetime
 from enum import Enum
 from typing import Any, Mapping, Optional, Sequence
@@ -741,3 +742,48 @@ def merge_review_flags(
         if reason not in combined:
             combined.append(reason)
     return merged_needs_review, combined
+
+
+def apply_validation(
+    extraction: Any,
+    config: Optional[ValidationConfig] = None,
+) -> tuple[Any, ValidationReport]:
+    """Validate an extraction payload and return an updated copy paired with its report."""
+    report = validate_extraction(extraction, config=config)
+    existing_needs_review = bool(_get_attr_or_key(extraction, "needs_review", False))
+    raw_reasons = _get_attr_or_key(extraction, "review_reasons", ()) or ()
+    existing_reasons = [str(reason) for reason in raw_reasons if reason]
+    merged_needs_review, merged_reasons = merge_review_flags(
+        existing_needs_review,
+        existing_reasons,
+        report,
+    )
+
+    if isinstance(extraction, Mapping):
+        updated = dict(extraction)
+        updated["needs_review"] = merged_needs_review
+        updated["review_reasons"] = merged_reasons
+        return updated, report
+
+    model_copy_fn = getattr(extraction, "model_copy", None)
+    if callable(model_copy_fn):
+        updated = model_copy_fn(
+            update={
+                "needs_review": merged_needs_review,
+                "review_reasons": merged_reasons,
+            }
+        )
+        return updated, report
+
+    if is_dataclass(extraction) and not isinstance(extraction, type):
+        updated = replace(
+            extraction,
+            needs_review=merged_needs_review,
+            review_reasons=merged_reasons,
+        )
+        return updated, report
+
+    updated = copy.copy(extraction)
+    setattr(updated, "needs_review", merged_needs_review)
+    setattr(updated, "review_reasons", merged_reasons)
+    return updated, report
