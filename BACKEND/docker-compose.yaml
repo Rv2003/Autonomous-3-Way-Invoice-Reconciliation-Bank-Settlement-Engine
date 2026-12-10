@@ -80,6 +80,13 @@ services:
       retries: 5
     restart: unless-stopped
 
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate --protocol http2 --url http://api:8080
+    depends_on:
+      - api
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   pdf_uploads:

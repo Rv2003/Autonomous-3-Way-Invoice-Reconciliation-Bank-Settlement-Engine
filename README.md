@@ -90,19 +90,19 @@ Telegram intake receives invoice documents and photos sent to a bot, stores them
 1. Create a bot with Telegram's **@BotFather** and copy its token. If a token has been exposed, revoke it with BotFather and create a replacement.
 2. Set `TELEGRAM_BOT_TOKEN` in `BACKEND/.env`. Keep this file private. Restart the API whenever you change the token; the running process does not reload `.env`.
 3. Start the API. From `BACKEND`, use `docker compose up -d --build` for Docker Compose (host port `8081`), or `go run ./cmd` for a local Go run (host port `8080`).
-4. Give Telegram a public HTTPS URL for the local API. For local testing, run ngrok in the same operating system/network context as the API:
+4. Give Telegram a public HTTPS URL for the local API. Docker Compose starts a Cloudflare Quick Tunnel (`tunnel` service) automatically with the API, so no extra terminal is needed. It forwards to `http://api:8080` inside the Docker network and uses HTTP/2, which works on networks that block QUIC/UDP. Find the current public URL with:
 
    ```powershell
-   ngrok http 8081
+   docker compose logs tunnel | Select-String "trycloudflare.com"
    ```
 
-   Use port `8081` with Docker Compose; use `ngrok http 8080` with a locally run Go API. Keep ngrok running. Copy its HTTPS forwarding address, then verify `https://<ngrok-host>/health` returns `hi`. If ngrok runs inside WSL while the API runs on Windows, `localhost` may refer to a different service; run ngrok on Windows or target the Windows host address and verify the health response before continuing.
-5. Register the webhook from PowerShell. Replace the placeholder with the HTTPS address ngrok displayed:
+   Quick Tunnel URLs change every time the `tunnel` container restarts, so register the webhook again after a restart. A new hostname can take 15–60 seconds before Telegram can resolve it; if `setWebhook` reports `Failed to resolve host`, wait and retry. Verify `https://<tunnel-host>/health` returns `hi` before continuing. If you run the API with `go run ./cmd` instead, run `cloudflared tunnel --url http://localhost:8080` (or `ngrok http 8080`) on the same machine.
+5. Register the webhook from PowerShell. Replace the placeholder with the HTTPS address the tunnel displayed:
 
    ```powershell
    $credential = Get-Credential -UserName "telegram" -Message "Enter the bot token as the password"
    $token = $credential.GetNetworkCredential().Password
-   $webhookUrl = "https://<ngrok-host>/webhooks/telegram"
+   $webhookUrl = "https://<tunnel-host>/webhooks/telegram"
    Invoke-RestMethod -Method Post `
      -Uri ("https://api.telegram.org/bot{0}/setWebhook" -f $token) `
      -Body @{ url = $webhookUrl }
@@ -111,10 +111,10 @@ Telegram intake receives invoice documents and photos sent to a bot, stores them
    Remove-Variable token,credential
    ```
 
-   Confirm the webhook info contains the URL you registered and no `last_error_message`. If the ngrok URL changes, register the new URL again. For production, use a stable public HTTPS domain instead of a temporary ngrok URL.
+   Confirm the webhook info contains the URL you registered and no `last_error_message`. If the tunnel URL changes, register the new URL again. For production, use a stable public HTTPS domain (for example a named Cloudflare Tunnel) instead of a temporary Quick Tunnel URL.
 6. Open the bot in Telegram, send `/start`, then send an invoice PDF as a document or send a photo. Check the Documents page or `GET /telegram/feed`. Duplicate Telegram message deliveries are ignored.
 
-The webhook returns an HTTP response before file processing finishes, so an HTTP `200` in ngrok does not guarantee that the document was stored. If a document is missing, check the API terminal for `failed to process telegram message` and confirm the API is running with the current bot token.
+The webhook returns an HTTP response before file processing finishes, so an HTTP `200` from the tunnel does not guarantee that the document was stored. If a document is missing, check the API terminal for `failed to process telegram message` and confirm the API is running with the current bot token.
 
 ## Start the application with Docker
 
@@ -127,7 +127,7 @@ docker compose ps
 docker compose logs -f api
 ```
 
-The Compose stack starts the API and PostgreSQL. The API listens on container port `8080` and is exposed on host port `8081`; PostgreSQL is available on port `5432`. Database migrations are embedded in the API and run automatically before it begins serving requests.
+The Compose stack starts the API, PostgreSQL, and a Cloudflare Quick Tunnel for the Telegram webhook. The API listens on container port `8080` and is exposed on host port `8081`; PostgreSQL is available on port `5432`. Database migrations are embedded in the API and run automatically before it begins serving requests.
 
 Check the API health endpoint at <http://localhost:8081/health>. Stop the services without deleting database data with:
 
