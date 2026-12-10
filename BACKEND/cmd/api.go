@@ -21,13 +21,14 @@ import (
 )
 
 type application struct {
-	config         config
-	db             *pgxpool.Pool
-	gmailClient    *gmail.Client
-	emailService   email.Service
-	pdfService     pdf.Service
-	inboundService inbound.Service
-	emailProcessor *email.Processor
+	config          config
+	db              *pgxpool.Pool
+	gmailClient     *gmail.Client
+	emailService    email.Service
+	pdfService      pdf.Service
+	inboundService  inbound.Service
+	emailProcessor  *email.Processor
+	telegramHandler *telegram.Handler
 	ocrQueue       *queue.Queue
 }
 
@@ -79,15 +80,16 @@ func (app *application) mount() http.Handler {
 	r.Get("/inbound/{id}/file", inboundHandler.ViewDocument)
 	r.Delete("/inbound/{id}", inboundHandler.DeleteDocument)
 
-	// Telegram Intake Webhook & Feed Handlers
-	botToken := env.GetString("TELEGRAM_BOT_TOKEN", "")
-	tgClient := telegram.NewClient(botToken)
-	tgHandler := &telegram.Handler{
-		BotToken:   botToken,
-		UploadDir:  env.GetString("UPLOAD_DIR", "uploads"),
-		Client:     tgClient,
-		Store:      telegram.NewPgStore(app.db),
-		PdfService: app.pdfService,
+	tgHandler := app.telegramHandler
+	if tgHandler == nil {
+		botToken := env.GetString("TELEGRAM_BOT_TOKEN", "")
+		tgHandler = &telegram.Handler{
+			BotToken:   botToken,
+			UploadDir:  env.GetString("UPLOAD_DIR", "uploads"),
+			Client:     telegram.NewClient(botToken),
+			Store:      telegram.NewPgStore(app.db),
+			PdfService: app.pdfService,
+		}
 	}
 
 	r.Post("/webhooks/telegram", tgHandler.Receive)

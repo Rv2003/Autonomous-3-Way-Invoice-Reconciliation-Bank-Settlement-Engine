@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/adapters/postgresql/migrations"
@@ -13,6 +14,7 @@ import (
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/gmail"
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/inbound"
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/pdf"
+	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/telegram"
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/queue"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -129,15 +131,36 @@ func main() {
 		inboundService,
 	)
 
+	botToken := env.GetString("TELEGRAM_BOT_TOKEN", "")
+	tgHandler := &telegram.Handler{
+		BotToken:   botToken,
+		UploadDir:  env.GetString("UPLOAD_DIR", "uploads"),
+		Client:     telegram.NewClient(botToken),
+		Store:      telegram.NewPgStore(pool),
+		PdfService: pdfService,
+		Log:        logger,
+	}
+
 	api := application{
-		config:         cfg,
-		db:             pool,
-		gmailClient:    gmailClient,
-		emailService:   emailService,
-		pdfService:     pdfService,
-		inboundService: inboundService,
-		emailProcessor: emailProcessor,
-		ocrQueue:       ocrQueue,
+		config:          cfg,
+		db:              pool,
+		gmailClient:     gmailClient,
+		emailService:    emailService,
+		pdfService:      pdfService,
+		inboundService:  inboundService,
+		emailProcessor:  emailProcessor,
+		telegramHandler: tgHandler,
+	}
+
+	// Automatically pull new Gmail attachments so emailed PDFs appear on the
+	// dashboard without pressing "Sync Inbox". Set GMAIL_POLL_INTERVAL=0 to disable.
+	pollInterval := gmailPollInterval(logger)
+	syncCtx, stopSync := context.WithCancel(ctx)
+	defer stopSync()
+	go emailProcessor.RunAutoSync(syncCtx, pollInterval, 10, logger)
+
+	if botToken != "" && strings.EqualFold(env.GetString("TELEGRAM_MODE", "polling"), "polling") {
+		go tgHandler.RunPolling(syncCtx)
 	}
 
 	if err := api.run(api.mount()); err != nil {
@@ -148,4 +171,25 @@ func main() {
 		)
 		os.Exit(1)
 	}
+}
+
+// gmailPollInterval reads GMAIL_POLL_INTERVAL (for example "30s" or "1m").
+// It defaults to 30 seconds; "0" disables automatic Gmail syncing.
+func gmailPollInterval(logger *slog.Logger) time.Duration {
+	const fallback = 30 * time.Second
+
+	raw := env.GetString("GMAIL_POLL_INTERVAL", "30s")
+	if raw == "0" {
+		return 0
+	}
+	interval, err := time.ParseDuration(raw)
+	if err != nil || interval < 0 {
+		logger.Warn("invalid GMAIL_POLL_INTERVAL; using default", "value", raw, "default", fallback.String())
+		return fallback
+	}
+	if interval > 0 && interval < 10*time.Second {
+		// Keep well inside Gmail API quotas.
+		return 10 * time.Second
+	}
+	return interval
 }
