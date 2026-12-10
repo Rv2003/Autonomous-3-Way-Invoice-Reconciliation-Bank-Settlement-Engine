@@ -15,6 +15,7 @@ import (
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/inbound"
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/pdf"
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/telegram"
+	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/queue"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -67,6 +68,17 @@ func main() {
 	}
 
 	logger.Info("connected to database")
+
+	ocrQueue := queue.NewQueue(env.GetString("REDIS_ADDR", "localhost:6379"))
+	queueCtx, cancelQueuePing := context.WithTimeout(ctx, 5*time.Second)
+	if err := ocrQueue.Ping(queueCtx); err != nil {
+		cancelQueuePing()
+		logger.Error("failed to connect to Redis OCR queue", "error", err)
+		_ = ocrQueue.Close()
+		os.Exit(1)
+	}
+	cancelQueuePing()
+	defer ocrQueue.Close()
 
 	migrationDB := stdlib.OpenDBFromPool(pool)
 	defer migrationDB.Close()

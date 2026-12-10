@@ -44,6 +44,10 @@ func TestLocalFrontendCORS(t *testing.T) {
 			if got := response.Header().Get("Access-Control-Allow-Origin"); got != tt.wantAllowOrigin {
 				t.Fatalf("Access-Control-Allow-Origin = %q, want %q", got, tt.wantAllowOrigin)
 			}
+			if tt.wantAllowOrigin != "" &&
+				response.Header().Get("Access-Control-Expose-Headers") != "X-OCR-Job-ID" {
+				t.Error("CORS response does not expose the OCR job ID header")
+			}
 			if nextCalled != tt.wantNext {
 				t.Fatalf("next called = %t, want %t", nextCalled, tt.wantNext)
 			}

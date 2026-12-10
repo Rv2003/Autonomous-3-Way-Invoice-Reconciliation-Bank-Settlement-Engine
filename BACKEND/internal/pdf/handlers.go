@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/json"
+	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/queue"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 )
@@ -24,12 +25,14 @@ const (
 )
 
 type handler struct {
-	service Service
+	service  Service
+	ocrQueue *queue.Queue
 }
 
-func NewHandler(service Service) *handler {
+func NewHandler(service Service, ocrQueue *queue.Queue) *handler {
 	return &handler{
-		service: service,
+		service:  service,
+		ocrQueue: ocrQueue,
 	}
 }
 
@@ -214,5 +217,29 @@ func (h *handler) CreatePdf(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	jobID := pdf.ID.String()
+	if err := h.ocrQueue.EnqueueOCRJob(r.Context(), queue.OCRJob{
+		JobID:      jobID,
+		DocumentID: jobID,
+		FilePath:   pdf.StoredPath,
+	}); err != nil {
+		rollbackPath, rollbackErr := h.service.DeletePdf(r.Context(), jobID)
+		if rollbackErr != nil {
+			log.Printf("enqueue OCR for PDF %s: %v; remove PDF metadata: %v", jobID, err, rollbackErr)
+			http.Error(w, "could not queue OCR; the uploaded PDF may need manual cleanup", http.StatusServiceUnavailable)
+			return
+		}
+		cleanPath, pathErr := safeUploadPath(rollbackPath)
+		if pathErr != nil {
+			log.Printf("enqueue OCR for PDF %s: %v; unsafe rollback path %q", jobID, err, rollbackPath)
+		} else if removeErr := os.Remove(cleanPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			log.Printf("enqueue OCR for PDF %s: %v; remove uploaded file %q: %v", jobID, err, cleanPath, removeErr)
+		}
+		log.Printf("enqueue OCR for PDF %s: %v", jobID, err)
+		http.Error(w, "could not queue OCR; the uploaded PDF was not retained", http.StatusServiceUnavailable)
+		return
+	}
+
+	w.Header().Set("X-OCR-Job-ID", jobID)
 	json.Write(w, http.StatusCreated, pdf)
 }

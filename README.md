@@ -59,6 +59,9 @@ Paste one value into `JWT_SECRET` and the other into `POSTGRES_PASSWORD` in `BAC
 | `COOKIE_SECURE` | Production | Set to `true` when the API is served over HTTPS; leave `false` for local HTTP development. |
 | `CORS_ALLOWED_ORIGINS` | For hosted frontends | Comma-separated exact frontend origins (scheme and host, with optional port; no path). Localhost origins are allowed by default. |
 | `GOOSE_DBSTRING` | For local Go runs/tools | Local PostgreSQL connection string; set it in `BACKEND/.env` using the same password as `POSTGRES_PASSWORD`. Docker Compose supplies the API's value automatically. |
+| `REDIS_ADDR` | For local Go API runs | Redis address; defaults to `localhost:6379`. Docker Compose sets it to `redis:6379`. |
+| `REDIS_URL` | For local OCR service/worker runs | Redis URL; defaults to `redis://localhost:6379/0`. Docker Compose sets it to `redis://redis:6379/0`. |
+| `OCR_MAX_ATTEMPTS` | Optional | Maximum worker attempts for a queued OCR job; defaults to `3`. |
 | `SEED_USER_PASSWORD` | Only when creating a test user | Password input consumed by the one-off user-creation command. |
 | `TELEGRAM_BOT_TOKEN` | Optional | Telegram Bot API token for incoming invoice intake. |
 | `TELEGRAM_MODE` | Optional | `polling` (default, works on `localhost` without `ngrok`) or `webhook`. |
@@ -72,7 +75,6 @@ Paste one value into `JWT_SECRET` and the other into `POSTGRES_PASSWORD` in `BAC
 | `OCR_DPI` | Optional | OCR render resolution; defaults to `200`. |
 | `MIN_TEXT_CHARS` | Optional | Minimum extracted PDF text characters before using the embedded text layer; defaults to `40`. |
 | `OCR_DET_LIMIT_SIDE` | Optional | PaddleOCR detection image limit; defaults to `960`. |
-| `OCR_WORKERS` | Optional | Maximum asynchronous OCR jobs processed concurrently; defaults to `1`. |
 
 ### Configure Gmail OAuth
 
@@ -143,6 +145,7 @@ docker compose logs -f api
 ```
 
 The Compose stack starts the API, PostgreSQL, and a Cloudflare Quick Tunnel for the Telegram webhook. The API listens on container port `8080` and is exposed on host port `8081`; PostgreSQL is available on port `5432`. Database migrations are embedded in the API and run automatically before it begins serving requests.
+The Compose stack starts the API, PostgreSQL, and Redis. The API listens on container port `8080` and is exposed on host port `8081`; PostgreSQL is available on port `5432`, and Redis is bound to local host port `6379`. Database migrations are embedded in the API and run automatically before it begins serving requests.
 
 Check the API health endpoint at <http://localhost:8081/health>. Stop the services without deleting database data with:
 
@@ -152,26 +155,36 @@ docker compose down
 
 Avoid `docker compose down -v` unless you intend to delete the database volume.
 
-### Run the optional OCR service
+### Run the optional OCR service and queue worker
 
-The OCR service is an optional Docker Compose profile so the main API and database do not download OCR models or consume OCR resources unless requested. From `BACKEND`, start it with:
-
-```powershell
-docker compose --profile ocr up -d --build ocr-service
-docker compose logs -f ocr-service
-```
-
-The first startup downloads PaddleOCR models and can take several minutes. The service listens locally at <http://localhost:8000>; check <http://localhost:8000/health> or open <http://localhost:8000/docs> for interactive API documentation. The port is bound to the local machine and is not exposed to the network.
-
-Send a PDF or image from PowerShell with `curl.exe`:
+The OCR service and worker are an optional Docker Compose profile. The API publishes uploaded PDFs to Redis; the worker reads files from the shared upload volume, runs PaddleOCR, and updates the PDF record with its status and extracted result. From `BACKEND`, start both with:
 
 ```powershell
-curl.exe -F "file=@C:\path\to\invoice.pdf" http://localhost:8000/ocr
+docker compose --profile ocr up -d --build api ocr-service ocr-worker
+docker compose logs -f ocr-worker
 ```
 
-`POST /ocr` waits for the OCR result. Add `-F "force_ocr=true"` to ignore embedded PDF text and run OCR on every page. For an asynchronous job, post to `/jobs` with the same multipart fields, then poll `/jobs/<job_id>` until its status is `done` or `failed`. Job state is held in memory and is lost when the service restarts. The service accepts uploads up to 25 MiB.
+The first startup downloads PaddleOCR models and can take several minutes. The OCR HTTP service listens locally at <http://localhost:8000>; check <http://localhost:8000/health> or open <http://localhost:8000/docs> for interactive API documentation. The port is bound to the local machine and is not exposed to the network.
 
-This service currently runs independently: PDF uploads and Telegram intake are not automatically submitted to it, and OCR results are not saved to the application database. Stop the optional service with `docker compose --profile ocr stop ocr-service`.
+Worker logs include job lifecycle events and per-page `OCR_PAGE_STARTED` / `OCR_PAGE_COMPLETED` events as PaddleOCR yields page results.
+
+Each `POST /pdf/submit` upload is queued automatically. The response includes the OCR job ID in the `X-OCR-Job-ID` header; poll `GET http://localhost:8000/jobs/<job_id>` until its status is `done` or `failed`. The completed result is retained in Redis for seven days, and the PDF row in the database receives its status, extracted text, structured OCR result, or error.
+
+You can also submit a PDF or image directly to the OCR service from PowerShell:
+
+```powershell
+curl.exe -F "file=@C:\path\to\invoice.pdf" http://localhost:8000/jobs
+```
+
+This returns a job ID immediately; poll `/jobs/<job_id>` for its status and result. Submit one file per request; concurrent requests are queued separately. Add `-F "force_ocr=true"` to run OCR on every PDF page instead of using an embedded text layer. Uploads are limited to 25 MiB. Failed jobs are retried up to `OCR_MAX_ATTEMPTS`; jobs that exhaust retries are written to the Redis stream `ocr:jobs:dead`.
+
+To process jobs concurrently, scale the worker service; each replica loads its own PaddleOCR model:
+
+```powershell
+docker compose --profile ocr up -d --scale ocr-worker=2 api ocr-service ocr-worker
+```
+
+`POST /ocr` remains a synchronous OCR endpoint. Stop the optional OCR components with `docker compose --profile ocr stop ocr-service ocr-worker`.
 
 ### Automatic API rebuilds during development
 
@@ -269,7 +282,7 @@ go build -o /tmp/invoice-reconciliation-api ./cmd
 
 The `CI` workflow runs on pushes, pull requests, or manual dispatch. It runs Go vet and race-enabled tests, builds the API and migrator, applies database migrations against PostgreSQL 17, builds the backend Docker image, installs frontend dependencies from the lockfile and builds the frontend, checks OCR service Python syntax, and validates the Docker Compose configuration. The `OCR service image` workflow builds the OCR Docker image when OCR service or Compose files change, or on manual dispatch. These workflows do not require repository secrets and do not publish container images.
 
-To run the Go API directly instead of the API container, keep PostgreSQL running, load `BACKEND/.env` into the shell, set `GOOSE_DBSTRING` to use `host=localhost` and the same `POSTGRES_PASSWORD`, then run `go run ./cmd`. The direct Go API listens on host port `8080`; Docker Compose exposes the API on host port `8081`.
+To run the Go API directly instead of the API container, keep PostgreSQL and Redis running, load `BACKEND/.env` into the shell, set `GOOSE_DBSTRING` to use `host=localhost` and the same `POSTGRES_PASSWORD`, set `REDIS_ADDR=localhost:6379`, then run `go run ./cmd`. The direct Go API listens on host port `8080`; Docker Compose exposes the API on host port `8081`. The OCR worker must be able to read the same `BACKEND/uploads` directory; for the simplest setup, run the API and OCR services through Docker Compose.
 
 ## Troubleshooting
 
