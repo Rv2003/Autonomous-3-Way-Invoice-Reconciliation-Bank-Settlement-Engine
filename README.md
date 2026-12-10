@@ -61,6 +61,7 @@ Paste one value into `JWT_SECRET` and the other into `POSTGRES_PASSWORD` in `BAC
 | `GMAIL_TOKEN_FILE` | Optional | Path to the OAuth token JSON file; defaults to `tokens/gmail-token.json` when run from `BACKEND`. Docker Compose mounts this folder for the API. |
 | `GMAIL_REDIRECT_URL` | Optional | OAuth callback URL; use `http://localhost:8081/email/gmail/callback` with Docker Compose or `http://localhost:8080/email/gmail/callback` for a locally run API. Register the exact URL used by the API in Google Cloud. |
 | `GMAIL_FRONTEND_URL` | Optional | Where to return after Gmail authorization; defaults to `http://localhost:5173/`. |
+| `GMAIL_POLL_INTERVAL` | Optional | How often the API checks the connected Gmail inbox for new emails and PDF attachments, for example `30s` or `1m`. Defaults to `30s`; minimum `10s`; set `0` to disable automatic syncing. |
 | `VITE_API_BASE_URL` | Optional | Frontend API base URL; defaults to `http://localhost:8081` for Docker Compose. Use `http://localhost:8080` for a locally run API. |
 | `OCR_DPI` | Optional | OCR render resolution; defaults to `200`. |
 | `MIN_TEXT_CHARS` | Optional | Minimum extracted PDF text characters before using the embedded text layer; defaults to `40`. |
@@ -82,6 +83,12 @@ go run ./cmd/gmail-test
 ```
 
 The dashboard fetches the latest 10 inbox messages for administrator accounts; use **Fetch latest emails** to refresh. The messages endpoint returns sender, subject, snippet, received date, and whether attachments exist; it does not download message bodies or attachments. Docker Compose passes OAuth settings from `BACKEND/.env` to the API and mounts the token directory so the callback can save the token. The token directory is ignored by Git.
+
+### Automatic email intake
+
+Once Gmail is connected, the API checks the inbox every `GMAIL_POLL_INTERVAL` (30 seconds by default) and stores new messages exactly like **Sync Inbox**: PDF attachments are saved to the inbound document store and the PDF list, and emails without a PDF are saved as text documents. The dashboard's **Gmail Extraction** card refreshes every few seconds, so an emailed invoice PDF appears without pressing any button, like Telegram intake. Already-ingested messages are skipped.
+
+This polling needs no public URL or tunnel. The `POST /webhooks/gmail` Pub/Sub route remains available for a production deployment with a stable HTTPS domain. If the inbox is not connected yet, the API logs one `Gmail auto-sync skipped` warning and keeps retrying until Gmail is connected. Check activity with `docker compose logs -f api`.
 
 ### Configure Telegram document intake
 

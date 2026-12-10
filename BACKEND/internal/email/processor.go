@@ -18,6 +18,7 @@ import (
 
 type Processor struct {
 	mu             sync.Mutex
+	syncMu         sync.Mutex
 	service        Service
 	gmailClient    *gmail.Client
 	pdfService     pdf.Service
@@ -166,6 +167,11 @@ func (p *Processor) SyncRecent(
 		maxMessages = 10
 	}
 
+	// Serialize syncs so the background poller and the dashboard "Sync Inbox"
+	// button never process the same message at the same time.
+	p.syncMu.Lock()
+	defer p.syncMu.Unlock()
+
 	client, err := p.ensureClient(ctx)
 	if err != nil {
 		return 0, err
@@ -175,6 +181,7 @@ func (p *Processor) SyncRecent(
 		List("me").
 		LabelIds("INBOX").
 		MaxResults(int64(maxMessages)).
+		Context(ctx).
 		Do()
 	if err != nil {
 		return 0, fmt.Errorf("list gmail messages: %w", err)

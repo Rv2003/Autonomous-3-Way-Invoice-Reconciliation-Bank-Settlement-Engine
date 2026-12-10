@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"time"
 
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/adapters/postgresql/migrations"
 	repo "github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/adapters/postgresql/sqlc"
@@ -126,6 +127,13 @@ func main() {
 		emailProcessor: emailProcessor,
 	}
 
+	// Automatically pull new Gmail attachments so emailed PDFs appear on the
+	// dashboard without pressing "Sync Inbox". Set GMAIL_POLL_INTERVAL=0 to disable.
+	pollInterval := gmailPollInterval(logger)
+	syncCtx, stopSync := context.WithCancel(ctx)
+	defer stopSync()
+	go emailProcessor.RunAutoSync(syncCtx, pollInterval, 10, logger)
+
 	if err := api.run(api.mount()); err != nil {
 		slog.Error(
 			"Server has failed to start",
@@ -134,4 +142,25 @@ func main() {
 		)
 		os.Exit(1)
 	}
+}
+
+// gmailPollInterval reads GMAIL_POLL_INTERVAL (for example "30s" or "1m").
+// It defaults to 30 seconds; "0" disables automatic Gmail syncing.
+func gmailPollInterval(logger *slog.Logger) time.Duration {
+	const fallback = 30 * time.Second
+
+	raw := env.GetString("GMAIL_POLL_INTERVAL", "30s")
+	if raw == "0" {
+		return 0
+	}
+	interval, err := time.ParseDuration(raw)
+	if err != nil || interval < 0 {
+		logger.Warn("invalid GMAIL_POLL_INTERVAL; using default", "value", raw, "default", fallback.String())
+		return fallback
+	}
+	if interval > 0 && interval < 10*time.Second {
+		// Keep well inside Gmail API quotas.
+		return 10 * time.Second
+	}
+	return interval
 }
