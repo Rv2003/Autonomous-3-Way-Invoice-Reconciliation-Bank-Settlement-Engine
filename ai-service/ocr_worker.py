@@ -1,18 +1,12 @@
-import csv
-import io
 import json
 import logging
 import os
 import socket
-import subprocess
 import threading
 import time
-import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 
 import psycopg
-import psutil
 import redis
 from psycopg.types.json import Jsonb
 
@@ -21,17 +15,10 @@ from main import initialize_ocr, process_document
 STREAM = "ocr:jobs"
 GROUP = "ocr-workers"
 DEAD_LETTER_STREAM = "ocr:jobs:dead"
-EVENT_STREAM = "ocr:metrics"
-WORKER_REGISTRY = "ocr:workers:last_seen"
-WORKER_KEY_PREFIX = "ocr:worker:"
 MAX_ATTEMPTS = int(os.getenv("OCR_MAX_ATTEMPTS", "3"))
 if MAX_ATTEMPTS < 1:
     raise ValueError("OCR_MAX_ATTEMPTS must be at least 1")
 JOB_TTL_SECONDS = 7 * 24 * 60 * 60
-HEARTBEAT_INTERVAL_SECONDS = 5
-WORKER_TTL_SECONDS = 90
-WORKER_REGISTRY_TTL_SECONDS = 10 * 60
-EVENT_STREAM_MAX_LENGTH = 1000
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 DEFAULT_APP_DIR = Path(__file__).resolve().parents[1] / "BACKEND"
 APP_DIR = Path(os.getenv("APP_DIR", str(DEFAULT_APP_DIR))).resolve()
@@ -43,150 +30,6 @@ DATABASE_SETTINGS = {
     "user": os.getenv("DB_USER", "invoice_app"),
     "password": os.getenv("DB_PASSWORD", "password123"),
 }
-
-
-def read_gpu_metrics():
-    command = [
-        "nvidia-smi",
-        "--query-gpu=index,name,utilization.gpu,memory.used,memory.total",
-        "--format=csv,noheader,nounits",
-    ]
-    try:
-        output = subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        ).stdout
-    except FileNotFoundError:
-        return {"available": False, "reason": "nvidia-smi is unavailable", "devices": []}
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        return {
-            "available": False,
-            "reason": type(exc).__name__,
-            "devices": [],
-        }
-
-    devices = []
-    try:
-        for row in csv.reader(io.StringIO(output), skipinitialspace=True):
-            if len(row) != 5:
-                raise ValueError("Unexpected nvidia-smi output")
-            devices.append(
-                {
-                    "index": int(row[0]),
-                    "name": row[1].strip(),
-                    "utilization_percent": float(row[2]),
-                    "memory_used_bytes": int(float(row[3]) * 1024 * 1024),
-                    "memory_total_bytes": int(float(row[4]) * 1024 * 1024),
-                }
-            )
-    except (TypeError, ValueError):
-        return {"available": False, "reason": "Could not parse nvidia-smi output", "devices": []}
-
-    if not devices:
-        return {"available": False, "reason": "No visible NVIDIA devices", "devices": []}
-    return {"available": True, "reason": "", "devices": devices}
-
-
-class WorkerTelemetry:
-    def __init__(self, client, worker_id, consumer):
-        self.client = client
-        self.worker_id = worker_id
-        self.consumer = consumer
-        self.host = socket.gethostname()
-        self.key = WORKER_KEY_PREFIX + worker_id
-        self.lock = threading.Lock()
-        self.status = "starting"
-        self.current_job_id = ""
-        self.current_document_id = ""
-        self.job_started_at = 0.0
-        self.process = psutil.Process()
-
-    def set_status(self, status):
-        with self.lock:
-            self.status = status
-
-    def start_job(self, job_id, document_id):
-        with self.lock:
-            self.status = "processing"
-            self.current_job_id = job_id
-            self.current_document_id = document_id
-            self.job_started_at = time.time()
-
-    def clear_job(self):
-        with self.lock:
-            self.status = "idle"
-            self.current_job_id = ""
-            self.current_document_id = ""
-            self.job_started_at = 0.0
-
-    def publish_event(self, event, **details):
-        payload = {
-            "event": event,
-            "worker_id": self.worker_id,
-            "consumer": self.consumer,
-            "component": "ocr-worker",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            **details,
-        }
-        self.client.xadd(
-            EVENT_STREAM,
-            {"data": json.dumps(payload)},
-            maxlen=EVENT_STREAM_MAX_LENGTH,
-            approximate=True,
-        )
-        logging.info(
-            "event=%s component=ocr-worker worker_id=%s details=%s",
-            event,
-            self.worker_id,
-            details,
-        )
-
-    def write_heartbeat(self):
-        now = time.time()
-        with self.lock:
-            snapshot = {
-                "status": self.status,
-                "current_job_id": self.current_job_id,
-                "current_document_id": self.current_document_id,
-                "job_started_at": self.job_started_at,
-            }
-
-        memory = psutil.virtual_memory()
-        metrics = {
-            "worker_id": self.worker_id,
-            "consumer": self.consumer,
-            "host": self.host,
-            "updated_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
-            "status": snapshot["status"],
-            "current_job_id": snapshot["current_job_id"],
-            "current_document_id": snapshot["current_document_id"],
-            "job_started_at": snapshot["job_started_at"],
-            "cpu_percent": self.process.cpu_percent(interval=None),
-            "process_memory_bytes": self.process.memory_info().rss,
-            "system_memory_used_bytes": memory.used,
-            "system_memory_total_bytes": memory.total,
-            "system_memory_percent": memory.percent,
-            "gpu": json.dumps(read_gpu_metrics()),
-        }
-        pipeline = self.client.pipeline(transaction=True)
-        pipeline.hset(self.key, mapping={key: str(value) for key, value in metrics.items()})
-        pipeline.expire(self.key, WORKER_TTL_SECONDS)
-        pipeline.zadd(WORKER_REGISTRY, {self.worker_id: now})
-        pipeline.zremrangebyscore(WORKER_REGISTRY, 0, now - WORKER_REGISTRY_TTL_SECONDS)
-        pipeline.execute()
-
-
-def heartbeat_loop(telemetry, stop):
-    while not stop.is_set():
-        try:
-            telemetry.write_heartbeat()
-        except redis.exceptions.RedisError:
-            logging.exception("could not publish worker heartbeat")
-        if stop.wait(HEARTBEAT_INTERVAL_SECONDS):
-            return
 
 
 def job_key(job_id):
@@ -257,7 +100,7 @@ def update_document(job, status, result=None, error=None):
     return True
 
 
-def process_message(client, consumer, message_id, fields, telemetry):
+def process_message(client, consumer, message_id, fields):
     job = json.loads(fields["payload"])
     job_id = job["job_id"]
     attempts = int(job.get("attempt", 0)) + 1
@@ -267,12 +110,6 @@ def process_message(client, consumer, message_id, fields, telemetry):
         job_id,
         document_id,
         message_id,
-    )
-    telemetry.publish_event(
-        "JOB_RECEIVED",
-        job_id=job_id,
-        document_id=document_id,
-        stream_id=message_id,
     )
     file_path = resolve_file_path(job["file_path"])
 
@@ -288,7 +125,6 @@ def process_message(client, consumer, message_id, fields, telemetry):
         job_id,
         document_id or "-",
         component="ocr-worker",
-        event_callback=telemetry.publish_event,
     )
     saved_to_database = update_document(job, "done", result=result)
     if saved_to_database:
@@ -296,12 +132,6 @@ def process_message(client, consumer, message_id, fields, telemetry):
             "event=RESULT_SAVED component=ocr-worker job_id=%s document_id=%s store=postgresql",
             job_id,
             document_id,
-        )
-        telemetry.publish_event(
-            "RESULT_SAVED",
-            job_id=job_id,
-            document_id=document_id,
-            store="postgresql",
         )
 
     pipeline = client.pipeline(transaction=True)
@@ -323,24 +153,11 @@ def process_message(client, consumer, message_id, fields, telemetry):
         job_id,
         document_id,
     )
-    telemetry.publish_event(
-        "RESULT_SAVED",
-        job_id=job_id,
-        document_id=document_id,
-        store="redis",
-    )
     logging.info(
         "event=JOB_ACKNOWLEDGED component=ocr-worker job_id=%s document_id=%s stream_id=%s reason=completed",
         job_id,
         document_id,
         message_id,
-    )
-    telemetry.publish_event(
-        "JOB_ACKNOWLEDGED",
-        job_id=job_id,
-        document_id=document_id,
-        stream_id=message_id,
-        reason="completed",
     )
     if job.get("remove_file_on_completion"):
         remove_job_file(file_path)
@@ -359,8 +176,7 @@ def remove_job_file(file_path):
         logging.exception("could not remove OCR job file %s", file_path)
 
 
-def handle_failure(client, message_id, fields, exc, telemetry):
-    telemetry.set_status("retrying")
+def handle_failure(client, message_id, fields, exc):
     job = json.loads(fields["payload"])
     attempts = int(job.get("attempt", 0)) + 1
     job_id = job["job_id"]
@@ -375,14 +191,6 @@ def handle_failure(client, message_id, fields, exc, telemetry):
         will_retry,
         error,
         exc_info=(type(exc), exc, exc.__traceback__),
-    )
-    telemetry.publish_event(
-        "JOB_FAILED",
-        job_id=job_id,
-        document_id=document_id,
-        attempt=attempts,
-        retrying=will_retry,
-        error_type=type(exc).__name__,
     )
 
     if will_retry:
@@ -403,13 +211,6 @@ def handle_failure(client, message_id, fields, exc, telemetry):
             job_id,
             document_id,
             message_id,
-        )
-        telemetry.publish_event(
-            "JOB_ACKNOWLEDGED",
-            job_id=job_id,
-            document_id=document_id,
-            stream_id=message_id,
-            reason="retry_enqueued",
         )
         return
 
@@ -435,19 +236,6 @@ def handle_failure(client, message_id, fields, exc, telemetry):
         document_id,
         message_id,
     )
-    telemetry.publish_event(
-        "JOB_PERMANENTLY_FAILED",
-        job_id=job_id,
-        document_id=document_id,
-        attempts=attempts,
-    )
-    telemetry.publish_event(
-        "JOB_ACKNOWLEDGED",
-        job_id=job_id,
-        document_id=document_id,
-        stream_id=message_id,
-        reason="dead_lettered",
-    )
 
     if job.get("remove_file_on_completion"):
         remove_job_file(Path(job["file_path"]))
@@ -455,26 +243,14 @@ def handle_failure(client, message_id, fields, exc, telemetry):
 
 def run_worker():
     client = redis.Redis.from_url(REDIS_URL, decode_responses=True)
-    worker_name = os.getenv("WORKER_NAME", socket.gethostname())
-    worker_id = f"{worker_name}-{uuid.uuid4().hex[:8]}"
-    consumer = worker_id
-    telemetry = WorkerTelemetry(client, worker_id, consumer)
-    heartbeat_stop = threading.Event()
-    heartbeat = threading.Thread(
-        target=heartbeat_loop,
-        args=(telemetry, heartbeat_stop),
-        daemon=True,
-    )
-    heartbeat.start()
-    try:
-        client.ping()
-        ensure_group(client)
-        initialize_ocr()
-        telemetry.set_status("idle")
-        telemetry.publish_event("WORKER_STARTED")
-        logging.info("%s started consuming %s", consumer, STREAM)
-        claim_cursor = "0-0"
+    consumer = os.getenv("WORKER_NAME", socket.gethostname())
+    client.ping()
+    ensure_group(client)
+    initialize_ocr()
+    logging.info("%s started consuming %s", consumer, STREAM)
+    claim_cursor = "0-0"
 
+    try:
         while True:
             claim_cursor, pending, _ = client.xautoclaim(
                 STREAM,
@@ -486,7 +262,10 @@ def run_worker():
             )
             if pending:
                 message_id, fields = pending[0]
-                process_claim_with_failure(client, consumer, message_id, fields, telemetry)
+                try:
+                    process_claim(client, consumer, message_id, fields)
+                except Exception as exc:
+                    handle_failure(client, message_id, fields, exc)
                 continue
             if claim_cursor == "0-0":
                 messages = client.xreadgroup(
@@ -498,26 +277,11 @@ def run_worker():
                 )
                 for _, jobs in messages:
                     for message_id, fields in jobs:
-                        process_claim_with_failure(client, consumer, message_id, fields, telemetry)
-    except Exception as exc:
-        telemetry.set_status("failed")
-        try:
-            telemetry.publish_event(
-                "WORKER_FAILED",
-                error_type=type(exc).__name__,
-            )
-        except redis.exceptions.RedisError:
-            logging.exception("could not publish worker failure event")
-        raise
+                        try:
+                            process_claim(client, consumer, message_id, fields)
+                        except Exception as exc:
+                            handle_failure(client, message_id, fields, exc)
     finally:
-        heartbeat_stop.set()
-        heartbeat.join()
-        try:
-            telemetry.publish_event("WORKER_STOPPED")
-            client.delete(telemetry.key)
-            client.zrem(WORKER_REGISTRY, worker_id)
-        except redis.exceptions.RedisError:
-            logging.exception("could not clear worker telemetry")
         client.close()
 
 
@@ -537,12 +301,7 @@ def refresh_claim(client, consumer, message_id, stop):
             logging.exception("could not refresh claim for OCR message %s", message_id)
 
 
-def process_claim(client, consumer, message_id, fields, telemetry):
-    job = json.loads(fields["payload"])
-    telemetry.start_job(
-        job["job_id"],
-        job.get("document_id", ""),
-    )
+def process_claim(client, consumer, message_id, fields):
     stop = threading.Event()
     heartbeat = threading.Thread(
         target=refresh_claim,
@@ -551,24 +310,10 @@ def process_claim(client, consumer, message_id, fields, telemetry):
     )
     heartbeat.start()
     try:
-        process_message(client, consumer, message_id, fields, telemetry)
+        process_message(client, consumer, message_id, fields)
     finally:
         stop.set()
         heartbeat.join()
-
-
-def process_claim_with_failure(client, consumer, message_id, fields, telemetry):
-    try:
-        try:
-            process_claim(client, consumer, message_id, fields, telemetry)
-        except Exception as exc:
-            handle_failure(client, message_id, fields, exc, telemetry)
-    finally:
-        telemetry.clear_job()
-        try:
-            telemetry.write_heartbeat()
-        except redis.exceptions.RedisError:
-            logging.exception("could not publish worker heartbeat after job")
 
 
 if __name__ == "__main__":
