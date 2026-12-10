@@ -61,6 +61,7 @@ Paste one value into `JWT_SECRET` and the other into `POSTGRES_PASSWORD` in `BAC
 | `GMAIL_TOKEN_FILE` | Optional | Path to the OAuth token JSON file; defaults to `tokens/gmail-token.json` when run from `BACKEND`. Docker Compose mounts this folder for the API. |
 | `GMAIL_REDIRECT_URL` | Optional | OAuth callback URL; use `http://localhost:8081/email/gmail/callback` with Docker Compose or `http://localhost:8080/email/gmail/callback` for a locally run API. Register the exact URL used by the API in Google Cloud. |
 | `GMAIL_FRONTEND_URL` | Optional | Where to return after Gmail authorization; defaults to `http://localhost:5173/`. |
+| `GMAIL_POLL_INTERVAL` | Optional | How often the API checks the connected Gmail inbox for new emails and PDF attachments, for example `30s` or `1m`. Defaults to `30s`; minimum `10s`; set `0` to disable automatic syncing. |
 | `VITE_API_BASE_URL` | Optional | Frontend API base URL; defaults to `http://localhost:8081` for Docker Compose. Use `http://localhost:8080` for a locally run API. |
 | `OCR_DPI` | Optional | OCR render resolution; defaults to `200`. |
 | `MIN_TEXT_CHARS` | Optional | Minimum extracted PDF text characters before using the embedded text layer; defaults to `40`. |
@@ -83,6 +84,12 @@ go run ./cmd/gmail-test
 
 The dashboard fetches the latest 10 inbox messages for administrator accounts; use **Fetch latest emails** to refresh. The messages endpoint returns sender, subject, snippet, received date, and whether attachments exist; it does not download message bodies or attachments. Docker Compose passes OAuth settings from `BACKEND/.env` to the API and mounts the token directory so the callback can save the token. The token directory is ignored by Git.
 
+### Automatic email intake
+
+Once Gmail is connected, the API checks the inbox every `GMAIL_POLL_INTERVAL` (30 seconds by default) and stores new messages exactly like **Sync Inbox**: PDF attachments are saved to the inbound document store and the PDF list, and emails without a PDF are saved as text documents. The dashboard's **Gmail Extraction** card refreshes every few seconds, so an emailed invoice PDF appears without pressing any button, like Telegram intake. Already-ingested messages are skipped.
+
+This polling needs no public URL or tunnel. The `POST /webhooks/gmail` Pub/Sub route remains available for a production deployment with a stable HTTPS domain. If the inbox is not connected yet, the API logs one `Gmail auto-sync skipped` warning and keeps retrying until Gmail is connected. Check activity with `docker compose logs -f api`.
+
 ### Configure Telegram document intake
 
 Telegram intake receives invoice documents and photos sent to a bot, stores them under `uploads/telegram`, and records them in PostgreSQL. PDF files are also added to the PDF document list. Intake does not itself run OCR or reconciliation.
@@ -90,19 +97,19 @@ Telegram intake receives invoice documents and photos sent to a bot, stores them
 1. Create a bot with Telegram's **@BotFather** and copy its token. If a token has been exposed, revoke it with BotFather and create a replacement.
 2. Set `TELEGRAM_BOT_TOKEN` in `BACKEND/.env`. Keep this file private. Restart the API whenever you change the token; the running process does not reload `.env`.
 3. Start the API. From `BACKEND`, use `docker compose up -d --build` for Docker Compose (host port `8081`), or `go run ./cmd` for a local Go run (host port `8080`).
-4. Give Telegram a public HTTPS URL for the local API. For local testing, run ngrok in the same operating system/network context as the API:
+4. Give Telegram a public HTTPS URL for the local API. Docker Compose starts a Cloudflare Quick Tunnel (`tunnel` service) automatically with the API, so no extra terminal is needed. It forwards to `http://api:8080` inside the Docker network and uses HTTP/2, which works on networks that block QUIC/UDP. Find the current public URL with:
 
    ```powershell
-   ngrok http 8081
+   docker compose logs tunnel | Select-String "trycloudflare.com"
    ```
 
-   Use port `8081` with Docker Compose; use `ngrok http 8080` with a locally run Go API. Keep ngrok running. Copy its HTTPS forwarding address, then verify `https://<ngrok-host>/health` returns `hi`. If ngrok runs inside WSL while the API runs on Windows, `localhost` may refer to a different service; run ngrok on Windows or target the Windows host address and verify the health response before continuing.
-5. Register the webhook from PowerShell. Replace the placeholder with the HTTPS address ngrok displayed:
+   Quick Tunnel URLs change every time the `tunnel` container restarts, so register the webhook again after a restart. A new hostname can take 15–60 seconds before Telegram can resolve it; if `setWebhook` reports `Failed to resolve host`, wait and retry. Verify `https://<tunnel-host>/health` returns `hi` before continuing. If you run the API with `go run ./cmd` instead, run `cloudflared tunnel --url http://localhost:8080` (or `ngrok http 8080`) on the same machine.
+5. Register the webhook from PowerShell. Replace the placeholder with the HTTPS address the tunnel displayed:
 
    ```powershell
    $credential = Get-Credential -UserName "telegram" -Message "Enter the bot token as the password"
    $token = $credential.GetNetworkCredential().Password
-   $webhookUrl = "https://<ngrok-host>/webhooks/telegram"
+   $webhookUrl = "https://<tunnel-host>/webhooks/telegram"
    Invoke-RestMethod -Method Post `
      -Uri ("https://api.telegram.org/bot{0}/setWebhook" -f $token) `
      -Body @{ url = $webhookUrl }
@@ -111,10 +118,10 @@ Telegram intake receives invoice documents and photos sent to a bot, stores them
    Remove-Variable token,credential
    ```
 
-   Confirm the webhook info contains the URL you registered and no `last_error_message`. If the ngrok URL changes, register the new URL again. For production, use a stable public HTTPS domain instead of a temporary ngrok URL.
+   Confirm the webhook info contains the URL you registered and no `last_error_message`. If the tunnel URL changes, register the new URL again. For production, use a stable public HTTPS domain (for example a named Cloudflare Tunnel) instead of a temporary Quick Tunnel URL.
 6. Open the bot in Telegram, send `/start`, then send an invoice PDF as a document or send a photo. Check the Documents page or `GET /telegram/feed`. Duplicate Telegram message deliveries are ignored.
 
-The webhook returns an HTTP response before file processing finishes, so an HTTP `200` in ngrok does not guarantee that the document was stored. If a document is missing, check the API terminal for `failed to process telegram message` and confirm the API is running with the current bot token.
+The webhook returns an HTTP response before file processing finishes, so an HTTP `200` from the tunnel does not guarantee that the document was stored. If a document is missing, check the API terminal for `failed to process telegram message` and confirm the API is running with the current bot token.
 
 ## Start the application with Docker
 
@@ -127,7 +134,7 @@ docker compose ps
 docker compose logs -f api
 ```
 
-The Compose stack starts the API and PostgreSQL. The API listens on container port `8080` and is exposed on host port `8081`; PostgreSQL is available on port `5432`. Database migrations are embedded in the API and run automatically before it begins serving requests.
+The Compose stack starts the API, PostgreSQL, and a Cloudflare Quick Tunnel for the Telegram webhook. The API listens on container port `8080` and is exposed on host port `8081`; PostgreSQL is available on port `5432`. Database migrations are embedded in the API and run automatically before it begins serving requests.
 
 Check the API health endpoint at <http://localhost:8081/health>. Stop the services without deleting database data with:
 

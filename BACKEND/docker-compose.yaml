@@ -31,6 +31,7 @@ services:
       GMAIL_REDIRECT_URL: http://localhost:8081/email/gmail/callback
       GMAIL_FRONTEND_URL: ${GMAIL_FRONTEND_URL:-http://localhost:5173/}
       GMAIL_TOKEN_FILE: /app/tokens/gmail-token.json
+      GMAIL_POLL_INTERVAL: ${GMAIL_POLL_INTERVAL:-30s}
       GOOSE_DBSTRING: "host=db user=invoice_app password=${POSTGRES_PASSWORD:-password123} dbname=invoice_reconciliation sslmode=disable"
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-9023300130:AAEp8JhyhqMi_1YgwwxRPWKTM997Jf_1TJo}
       UPLOAD_DIR: uploads
@@ -78,6 +79,13 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate --protocol http2 --url http://api:8080
+    depends_on:
+      - api
     restart: unless-stopped
 
 volumes:
