@@ -13,6 +13,7 @@ import (
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/gmail"
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/inbound"
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/pdf"
+	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/queue"
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/telegram"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -27,6 +28,7 @@ type application struct {
 	pdfService     pdf.Service
 	inboundService inbound.Service
 	emailProcessor *email.Processor
+	ocrQueue       *queue.Queue
 }
 
 type config struct {
@@ -129,7 +131,7 @@ func (app *application) mount() http.Handler {
 		w.Write([]byte("hi"))
 	})
 
-	pdfHandler := pdf.NewHandler(app.pdfService)
+	pdfHandler := pdf.NewHandler(app.pdfService, app.ocrQueue)
 	r.Get("/pdf", pdfHandler.ListPdf)
 	r.Get("/pdf/{id}/file", pdfHandler.ViewPdf)
 	r.Post("/pdf/submit", pdfHandler.CreatePdf)
@@ -156,6 +158,7 @@ func localFrontendCORS(allowedOrigins map[string]struct{}) func(http.Handler) ht
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Expose-Headers", "X-OCR-Job-ID")
 				w.Header().Add("Vary", "Origin")
 			}
 

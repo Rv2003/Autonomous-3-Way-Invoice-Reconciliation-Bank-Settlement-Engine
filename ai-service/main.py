@@ -1,10 +1,13 @@
 import io
+import json
+import logging
 import os
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
 
 os.environ.setdefault("FLAGS_use_mkldnn", "0")
 os.environ.setdefault("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT", "False")
@@ -12,36 +15,87 @@ os.environ.setdefault("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT", "False")
 import numpy as np
 import pdfplumber
 import pypdfium2 as pdfium
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from PIL import Image, UnidentifiedImageError
 from paddleocr import PaddleOCR
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 DPI = int(os.getenv("OCR_DPI", "200"))
 MIN_TEXT_CHARS = int(os.getenv("MIN_TEXT_CHARS", "40"))
 DET_LIMIT_SIDE = int(os.getenv("OCR_DET_LIMIT_SIDE", "960"))
-WORKERS = int(os.getenv("OCR_WORKERS", "1"))
 MAX_UPLOAD_BYTES = 25 << 20
 SCALE = DPI / 72.0
+JOB_TTL_SECONDS = 7 * 24 * 60 * 60
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+DEFAULT_UPLOAD_DIR = Path(__file__).resolve().parents[1] / "BACKEND" / "uploads"
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", str(DEFAULT_UPLOAD_DIR)))
 
 state = {}
-jobs = {}
 ocr_lock = threading.Lock()
-pool = ThreadPoolExecutor(max_workers=WORKERS)
 
 
 @asynccontextmanager
 async def lifespan(app):
-    state["ocr"] = PaddleOCR(
-        lang="en",
-        use_doc_orientation_classify=False,
-        use_doc_unwarping=False,
-        use_textline_orientation=False,
-        text_det_limit_side_len=DET_LIMIT_SIDE,
-        text_det_limit_type="max",
+    redis_client = Redis.from_url(REDIS_URL, decode_responses=True)
+    try:
+        await redis_client.ping()
+        app.state.redis = redis_client
+        app.state.ocr = initialize_ocr()
+        yield
+    finally:
+        await redis_client.aclose()
+
+
+def initialize_ocr():
+    if "ocr" not in state:
+        state["ocr"] = PaddleOCR(
+            lang="en",
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+            use_textline_orientation=False,
+            text_det_limit_side_len=DET_LIMIT_SIDE,
+            text_det_limit_type="max",
+        )
+    return state["ocr"]
+
+
+def process_document(
+    file_path,
+    force_ocr=False,
+    job_id="-",
+    document_id="-",
+    component="ocr-service",
+):
+    initialize_ocr()
+    started_at = time.perf_counter()
+    path = Path(file_path)
+    logging.info(
+        "event=DOCUMENT_LOADING component=%s job_id=%s document_id=%s file_path=%s",
+        component,
+        job_id,
+        document_id,
+        path,
     )
-    app.state.ocr = state["ocr"]
-    yield
+    data = path.read_bytes()
+    logging.info(
+        "event=OCR_STARTED component=%s job_id=%s document_id=%s bytes=%s",
+        component,
+        job_id,
+        document_id,
+        len(data),
+    )
+    result = process(data, force_ocr, job_id, document_id, component)
+    logging.info(
+        "event=OCR_COMPLETED component=%s job_id=%s document_id=%s pages=%s seconds=%.3f",
+        component,
+        job_id,
+        document_id,
+        len(result["pages"]),
+        time.perf_counter() - started_at,
+    )
+    return result
 
 
 app = FastAPI(title="OCR service", lifespan=lifespan)
@@ -64,11 +118,26 @@ def text_layer_lines(page):
     return lines
 
 
-def run_ocr(image: Image.Image, page_number: int):
+def run_ocr(
+    image: Image.Image,
+    page_number: int,
+    job_id: str,
+    document_id: str,
+    component: str,
+):
     image_array = np.asarray(image.convert("RGB"))[:, :, ::-1]
+    logging.info(
+        "event=OCR_PAGE_STARTED component=%s job_id=%s document_id=%s page=%s",
+        component,
+        job_id,
+        document_id,
+        page_number,
+    )
     with ocr_lock:
-        results = state["ocr"].predict(image_array)
-    result = next(iter(results))
+        results = state["ocr"].predict_iter(image_array)
+        result = next(iter(results), None)
+    if result is None:
+        raise RuntimeError("PaddleOCR returned no result for page " + str(page_number))
     lines = [
         {
             "text": text,
@@ -79,6 +148,14 @@ def run_ocr(image: Image.Image, page_number: int):
             result["rec_texts"], result["rec_scores"], result["rec_polys"]
         )
     ]
+    logging.info(
+        "event=OCR_PAGE_COMPLETED component=%s job_id=%s document_id=%s page=%s lines=%s",
+        component,
+        job_id,
+        document_id,
+        page_number,
+        len(lines),
+    )
     return {
         "page": page_number,
         "source": "ocr",
@@ -88,7 +165,13 @@ def run_ocr(image: Image.Image, page_number: int):
     }
 
 
-def process(data: bytes, force_ocr: bool = False):
+def process(
+    data: bytes,
+    force_ocr: bool = False,
+    job_id: str = "-",
+    document_id: str = "-",
+    component: str = "ocr-service",
+):
     started_at = time.perf_counter()
     pages = []
     if data[:4] == b"%PDF":
@@ -107,10 +190,26 @@ def process(data: bytes, force_ocr: bool = False):
                                 "lines": lines,
                             }
                         )
+                        logging.info(
+                            "event=PAGE_TEXT_EXTRACTED component=%s job_id=%s document_id=%s page=%s lines=%s",
+                            component,
+                            job_id,
+                            document_id,
+                            index + 1,
+                            len(lines),
+                        )
                     else:
                         image = rendered[index].render(scale=SCALE).to_pil()
                         try:
-                            pages.append(run_ocr(image, index + 1))
+                            pages.append(
+                                run_ocr(
+                                    image,
+                                    index + 1,
+                                    job_id,
+                                    document_id,
+                                    component,
+                                )
+                            )
                         finally:
                             image.close()
         finally:
@@ -118,7 +217,7 @@ def process(data: bytes, force_ocr: bool = False):
     else:
         try:
             with Image.open(io.BytesIO(data)) as image:
-                pages.append(run_ocr(image, 1))
+                pages.append(run_ocr(image, 1, job_id, document_id, component))
         except (UnidentifiedImageError, OSError) as exc:
             raise ValueError("Unsupported file: expected a PDF or an image") from exc
     return {"pages": pages, "seconds": round(time.perf_counter() - started_at, 3)}
@@ -150,25 +249,65 @@ async def ocr_sync(file: UploadFile = File(...), force_ocr: bool = False):
         raise HTTPException(status_code=415, detail=str(exc)) from exc
 
 
-def run_job(job_id: str, data: bytes, force_ocr: bool):
-    jobs[job_id] = {"status": "processing"}
-    try:
-        jobs[job_id] = {"status": "done", "result": process(data, force_ocr)}
-    except Exception as exc:
-        jobs[job_id] = {"status": "failed", "error": str(exc)}
-
-
 @app.post("/jobs", status_code=202)
-async def create_job(file: UploadFile = File(...), force_ocr: bool = False):
+async def create_job(request: Request, file: UploadFile = File(...), force_ocr: bool = False):
     data = await read_upload(file)
     job_id = uuid.uuid4().hex
-    jobs[job_id] = {"status": "pending"}
-    pool.submit(run_job, job_id, data, force_ocr)
+    job_dir = UPLOAD_DIR / "ocr-jobs"
+    job_path = job_dir / (job_id + ".upload")
+    try:
+        await run_in_threadpool(job_dir.mkdir, parents=True, exist_ok=True)
+        await run_in_threadpool(job_path.write_bytes, data)
+    except OSError as exc:
+        logging.exception("could not store OCR job upload")
+        raise HTTPException(status_code=500, detail="Could not store uploaded file") from exc
+
+    job = {
+        "job_id": job_id,
+        "document_id": "",
+        "file_path": str(job_path),
+        "force_ocr": force_ocr,
+        "remove_file_on_completion": True,
+    }
+    status_key = "ocr:job:" + job_id
+    redis_client = request.app.state.redis
+    pipeline = redis_client.pipeline(transaction=True)
+    pipeline.hset(
+        status_key,
+        mapping={
+            "job_id": job_id,
+            "document_id": "",
+            "status": "queued",
+            "attempts": 0,
+        },
+    )
+    pipeline.expire(status_key, JOB_TTL_SECONDS)
+    pipeline.xadd("ocr:jobs", {"payload": json.dumps(job)})
+    try:
+        await pipeline.execute()
+    except RedisError as exc:
+        try:
+            await run_in_threadpool(job_path.unlink, missing_ok=True)
+        except OSError:
+            logging.exception("could not remove upload after Redis enqueue failure")
+        logging.exception("could not enqueue OCR job")
+        raise HTTPException(status_code=503, detail="OCR queue is unavailable") from exc
     return {"job_id": job_id}
 
 
 @app.get("/jobs/{job_id}")
-def get_job(job_id: str):
-    if job_id not in jobs:
+async def get_job(job_id: str, request: Request):
+    status = await request.app.state.redis.hgetall("ocr:job:" + job_id)
+    if not status:
         raise HTTPException(status_code=404, detail="Unknown job")
-    return jobs[job_id]
+    response: dict[str, Any] = {
+        "job_id": status["job_id"],
+        "document_id": status.get("document_id", ""),
+        "status": status["status"],
+        "attempts": int(status.get("attempts", "0")),
+    }
+    if "result" in status:
+        response["result"] = json.loads(status["result"])
+    if "error" in status:
+        response["error"] = status["error"]
+    return response

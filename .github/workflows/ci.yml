@@ -71,7 +71,7 @@ jobs:
           python-version: "3.12"
 
       - name: Check OCR service Python syntax
-        run: python -m py_compile ai-service/main.py
+        run: python -m py_compile ai-service/main.py ai-service/ocr_worker.py
 
       - name: Validate Docker Compose configuration
         run: docker compose -f BACKEND/docker-compose.yaml config --quiet

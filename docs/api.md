@@ -25,7 +25,7 @@ Create a user with `full_name`, `email`, `password`, `confirm_password`, and `ro
 |---|---|---|---|
 | GET | `/pdf` | Public | List uploaded documents |
 | GET | `/pdf/{id}/file` | Public | View an uploaded PDF inline |
-| POST | `/pdf/submit` | Public | Upload a PDF |
+| POST | `/pdf/submit` | Public | Upload a PDF and enqueue OCR; the response includes the job ID in the `X-OCR-Job-ID` header |
 | DELETE | `/pdf/{id}` | Authenticated | Delete a document and its stored PDF file |
 | POST | `/webhooks/gmail` | Public | Google Cloud Pub/Sub push notification webhook for Gmail |
 | POST | `/email/sync` | Public | On-demand scan of Gmail inbox for new invoice attachments |
@@ -35,3 +35,5 @@ Create a user with `full_name`, `email`, `password`, `confirm_password`, and `ro
 | DELETE | `/inbound/{id}` | Public | Delete an inbound document record and its stored file |
 | POST | `/webhooks/telegram` | Public | Telegram document intake webhook |
 | GET | `/telegram/feed` | Public | List recent Telegram-extracted inbound documents |
+
+OCR job submission and status endpoints belong to the separate OCR service on port `8000`: `POST /jobs` accepts one PDF or image per request, and `GET /jobs/{job_id}` returns its status and result. The Go API's `/pdf/submit` route queues its uploaded PDF automatically. OCR status and extracted data for those documents are also saved to the PDF database record.
