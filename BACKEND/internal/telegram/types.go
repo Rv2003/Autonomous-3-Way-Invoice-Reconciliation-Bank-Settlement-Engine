@@ -66,3 +66,9 @@ type InboundDocument struct {
 	Status            string    `json:"status"`
 	ReceivedAt        time.Time `json:"received_at"`
 }
+
+type UpdatesResponse struct {
+	OK          bool     `json:"ok"`
+	Result      []Update `json:"result,omitempty"`
+	Description string   `json:"description,omitempty"`
+}

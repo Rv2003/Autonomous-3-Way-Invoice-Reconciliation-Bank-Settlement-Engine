@@ -64,6 +64,48 @@ func (h *Handler) Receive(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (h *Handler) RunPolling(ctx context.Context) {
+	if h.BotToken == "" || h.Client == nil {
+		return
+	}
+	if err := h.Client.DeleteWebhook(ctx); err != nil {
+		h.logger().Warn("failed to clear telegram webhook before polling", "err", err)
+	}
+	h.logger().Info("telegram polling started")
+	var offset int64
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		updates, err := h.Client.GetUpdates(ctx, offset, 25)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			h.logger().Warn("telegram getUpdates failed", "err", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+			continue
+		}
+		for _, update := range updates {
+			if update.UpdateID >= offset {
+				offset = update.UpdateID + 1
+			}
+			if update.Message == nil {
+				continue
+			}
+			msgCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+			if err := h.handleMessage(msgCtx, update.Message); err != nil {
+				h.logger().Error("failed to process telegram message", "err", err)
+			}
+			cancel()
+		}
+	}
+}
+
 func (h *Handler) handleMessage(ctx context.Context, msg *Message) error {
 	var (
 		fileID   string

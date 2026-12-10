@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/adapters/postgresql/migrations"
@@ -13,6 +14,7 @@ import (
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/gmail"
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/inbound"
 	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/pdf"
+	"github.com/Rv2003/Autonomous-3-Way-Invoice-Reconciliation-Bank-Settlement-Engine/BACKEND/internal/telegram"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -117,14 +119,25 @@ func main() {
 		inboundService,
 	)
 
+	botToken := env.GetString("TELEGRAM_BOT_TOKEN", "")
+	tgHandler := &telegram.Handler{
+		BotToken:   botToken,
+		UploadDir:  env.GetString("UPLOAD_DIR", "uploads"),
+		Client:     telegram.NewClient(botToken),
+		Store:      telegram.NewPgStore(pool),
+		PdfService: pdfService,
+		Log:        logger,
+	}
+
 	api := application{
-		config:         cfg,
-		db:             pool,
-		gmailClient:    gmailClient,
-		emailService:   emailService,
-		pdfService:     pdfService,
-		inboundService: inboundService,
-		emailProcessor: emailProcessor,
+		config:          cfg,
+		db:              pool,
+		gmailClient:     gmailClient,
+		emailService:    emailService,
+		pdfService:      pdfService,
+		inboundService:  inboundService,
+		emailProcessor:  emailProcessor,
+		telegramHandler: tgHandler,
 	}
 
 	// Automatically pull new Gmail attachments so emailed PDFs appear on the
@@ -133,6 +146,10 @@ func main() {
 	syncCtx, stopSync := context.WithCancel(ctx)
 	defer stopSync()
 	go emailProcessor.RunAutoSync(syncCtx, pollInterval, 10, logger)
+
+	if botToken != "" && strings.EqualFold(env.GetString("TELEGRAM_MODE", "polling"), "polling") {
+		go tgHandler.RunPolling(syncCtx)
+	}
 
 	if err := api.run(api.mount()); err != nil {
 		slog.Error(

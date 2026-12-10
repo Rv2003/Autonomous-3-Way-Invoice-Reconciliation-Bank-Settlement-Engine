@@ -19,7 +19,12 @@ This repository contains a Go API, PostgreSQL database, and React/Vite frontend 
 
 ## Environment setup
 
-The backend Compose project reads environment variables from `BACKEND/.env`. Create it from the committed template:
+For a one-command local setup (generates `BACKEND/.env` with random secrets, starts Docker Compose, and installs frontend packages):
+
+- **PowerShell:** `.\setup.ps1`
+- **WSL / Bash:** `bash ./setup.sh`
+
+Or configure manually: the backend Compose project reads environment variables from `BACKEND/.env`. Create it from the committed template:
 
 ### WSL / Bash
 
@@ -55,7 +60,8 @@ Paste one value into `JWT_SECRET` and the other into `POSTGRES_PASSWORD` in `BAC
 | `CORS_ALLOWED_ORIGINS` | For hosted frontends | Comma-separated exact frontend origins (scheme and host, with optional port; no path). Localhost origins are allowed by default. |
 | `GOOSE_DBSTRING` | For local Go runs/tools | Local PostgreSQL connection string; set it in `BACKEND/.env` using the same password as `POSTGRES_PASSWORD`. Docker Compose supplies the API's value automatically. |
 | `SEED_USER_PASSWORD` | Only when creating a test user | Password input consumed by the one-off user-creation command. |
-| `TELEGRAM_BOT_TOKEN` | Optional | Telegram Bot API token for incoming invoice intake webhook. |
+| `TELEGRAM_BOT_TOKEN` | Optional | Telegram Bot API token for incoming invoice intake. |
+| `TELEGRAM_MODE` | Optional | `polling` (default, works on `localhost` without `ngrok`) or `webhook`. |
 | `GMAIL_CLIENT_ID` | For Gmail authorization/testing | OAuth client ID from your Google Cloud Web application credentials. |
 | `GMAIL_CLIENT_SECRET` | For Gmail authorization/testing | OAuth client secret from your Google Cloud **Web application** credentials. Keep this value private. |
 | `GMAIL_TOKEN_FILE` | Optional | Path to the OAuth token JSON file; defaults to `tokens/gmail-token.json` when run from `BACKEND`. Docker Compose mounts this folder for the API. |
@@ -93,6 +99,8 @@ This polling needs no public URL or tunnel. The `POST /webhooks/gmail` Pub/Sub r
 ### Configure Telegram document intake
 
 Telegram intake receives invoice documents and photos sent to a bot, stores them under `uploads/telegram`, and records them in PostgreSQL. PDF files are also added to the PDF document list. Intake does not itself run OCR or reconciliation.
+
+By default (`TELEGRAM_MODE=polling`), the API clears any old webhook and polls Telegram directly using `getUpdates`, so it works on `localhost` without `ngrok`. If you prefer webhook mode, set `TELEGRAM_MODE=webhook` in `BACKEND/.env` and follow steps 4–5 below.
 
 1. Create a bot with Telegram's **@BotFather** and copy its token. If a token has been exposed, revoke it with BotFather and create a replacement.
 2. Set `TELEGRAM_BOT_TOKEN` in `BACKEND/.env`. Keep this file private. Restart the API whenever you change the token; the running process does not reload `.env`.
