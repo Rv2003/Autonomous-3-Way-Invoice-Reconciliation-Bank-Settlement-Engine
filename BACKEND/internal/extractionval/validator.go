@@ -495,6 +495,17 @@ func validateDates(headers Headers, docType string, issues *[]Issue, checkedRule
 				Message:   "Transfer date is missing and could not be verified.",
 			})
 		}
+	} else if docType == "GOODS_RECEIVED_NOTE" {
+		hasDocDate := parsedDates["document_date"] != nil || headers.DocumentDate.Present
+		hasDeliveryDate := parsedDates["delivery_date"] != nil || headers.DeliveryDate.Present
+		if !hasDocDate && !hasDeliveryDate {
+			*issues = append(*issues, Issue{
+				Code:      CodeMissingRequiredField,
+				Severity:  SeverityWarning,
+				FieldPath: "headers.delivery_date",
+				Message:   "GRN delivery_date or document_date is missing and could not be verified.",
+			})
+		}
 	} else if docType != "UNKNOWN" {
 		if parsedDates["document_date"] == nil && !headers.DocumentDate.Present {
 			*issues = append(*issues, Issue{

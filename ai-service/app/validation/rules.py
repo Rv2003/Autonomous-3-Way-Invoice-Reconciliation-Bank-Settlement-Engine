@@ -307,6 +307,18 @@ def _validate_dates(
                     message="Transfer date is missing and could not be verified.",
                 )
             )
+    elif doc_type == "GOODS_RECEIVED_NOTE":
+        has_doc_date = parsed_dates["document_date"] is not None or _extract_field_value(headers, "document_date") is not None
+        has_delivery_date = parsed_dates["delivery_date"] is not None or _extract_field_value(headers, "delivery_date") is not None
+        if not has_doc_date and not has_delivery_date:
+            issues.append(
+                ValidationIssue(
+                    code=ValidationCode.MISSING_REQUIRED_FIELD,
+                    severity=IssueSeverity.WARNING,
+                    field_path="headers.delivery_date",
+                    message="GRN delivery_date or document_date is missing and could not be verified.",
+                )
+            )
     elif doc_type != "UNKNOWN":
         if parsed_dates["document_date"] is None and _extract_field_value(headers, "document_date") is None:
             issues.append(

@@ -201,6 +201,24 @@ func TestBankSlipGRNAndApplyValidation(t *testing.T) {
 	if len(updated.ReviewReasons) != 2 {
 		t.Fatalf("expected 2 merged review reasons, got %+v", updated.ReviewReasons)
 	}
+
+	grn := Payload{
+		DocumentType: "GOODS_RECEIVED_NOTE",
+		Headers: Headers{
+			DocumentNumber: Field{Present: true, Value: "GRN-502"},
+			DeliveryDate:   Field{Present: true, Value: "2026-11-08"},
+		},
+		LineItems: []LineItem{
+			{RowIndex: 1, Quantity: Field{Present: true, Value: 50}},
+		},
+	}
+	grnReport, err := Validate(grn, DefaultConfig())
+	if err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+	if grnReport.Status != StatusValid {
+		t.Fatalf("expected GRN with delivery_date only to be VALID, got %+v", grnReport)
+	}
 }
 
 func TestInvalidConfigReturnsError(t *testing.T) {

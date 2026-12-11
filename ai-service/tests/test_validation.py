@@ -256,7 +256,6 @@ def test_bank_transfer_slip_and_grn_rules() -> None:
         "document_type": "GOODS_RECEIVED_NOTE",
         "headers": {
             "document_number": _field("GRN-501"),
-            "document_date": _field("2026-12-09"),
             "delivery_date": _field("2026-12-10"),
         },
         "line_items": [
@@ -265,6 +264,18 @@ def test_bank_transfer_slip_and_grn_rules() -> None:
     }
     grn_report = validate_extraction(grn)
     assert grn_report.status == ValidationStatus.VALID
+
+    grn_missing_dates = {
+        "document_type": "GOODS_RECEIVED_NOTE",
+        "headers": {
+            "document_number": _field("GRN-502"),
+        },
+        "line_items": [
+            {"row_index": 1, "description": _field("Keyboard"), "quantity": _field(2)},
+        ],
+    }
+    grn_missing_report = validate_extraction(grn_missing_dates)
+    assert grn_missing_report.status == ValidationStatus.NEEDS_REVIEW
 
 
 def test_merge_review_flags_deduplicates_reasons() -> None:
